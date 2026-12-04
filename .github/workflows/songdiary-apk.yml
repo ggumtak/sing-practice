@@ -1,18 +1,17 @@
-# 노래일기: every push that changes the app
-#   1. becomes an in-app update (the songdiary-ota branch): the app takes it by itself, no reinstall
-#   2. is built into an APK and put in your Google Drive (only needed for a new phone or a new Android side)
-# Drive side: the Apps Script web app songdiary/tools/gdrive/upload.gs and two secrets, SONGDIARY_DRIVE_URL and
-# SONGDIARY_DRIVE_KEY. Until they exist the job only says so. The APK signing key is made on the first build and
-# kept in that Drive folder (never in git or the Actions cache: this repository is public); the update-signing key
-# is derived from it, so nothing else needs setting up.
-name: 소리일기 APK → Google Drive
+# 소리일기: every push that changes the app
+#   1. builds a signed release APK and publishes it to GitHub Releases (and a 7-day Actions artifact)
+#   2. publishes the same screens as an in-app update on the songdiary-ota branch (no reinstall needed)
+# Signing key: stored in GitHub Actions Secrets (SONGDIARY_KEYSTORE_B64, SONGDIARY_STOREPASS).
+# The ECDSA P-256 in-app update signing key is deterministically derived from the APK keystore.
+name: 소리일기 APK · 앱 안 업데이트
 
 on:
   push:
+    branches:
+      - main
     paths:
       - 'songdiary/www/**'
       - 'songdiary/native/**'
-      - 'songdiary/tools/drive_apk.py'
       - 'songdiary/tools/ci_release.py'
       - '.github/workflows/songdiary-apk.yml'
   workflow_dispatch:
@@ -33,14 +32,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      SONGDIARY_DRIVE_URL: ${{ secrets.SONGDIARY_DRIVE_URL }}
-      SONGDIARY_DRIVE_KEY: ${{ secrets.SONGDIARY_DRIVE_KEY }}
+      SONGDIARY_KEYSTORE_B64: ${{ secrets.SONGDIARY_KEYSTORE_B64 }}
+      SONGDIARY_STOREPASS: ${{ secrets.SONGDIARY_STOREPASS }}
     steps:
-      - name: Google Drive set up?
+      - name: Signing key set up?
         id: on
         run: |
-          if [ -n "$SONGDIARY_DRIVE_URL" ] && [ -n "$SONGDIARY_DRIVE_KEY" ]; then echo "on=true" >> "$GITHUB_OUTPUT"
-          else echo "::notice::SONGDIARY_DRIVE_URL / SONGDIARY_DRIVE_KEY secrets are not set yet: no APK this time (songdiary/tools/gdrive/upload.gs)"; fi
+          if [ -n "$SONGDIARY_KEYSTORE_B64" ] && [ -n "$SONGDIARY_STOREPASS" ]; then echo "on=true" >> "$GITHUB_OUTPUT"
+          else echo "::notice::SONGDIARY_KEYSTORE_B64 / SONGDIARY_STOREPASS secrets are not set yet: skipping build"; fi
 
       - uses: actions/checkout@v4
         if: steps.on.outputs.on == 'true'
@@ -64,11 +63,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         if: steps.on.outputs.on == 'true'
 
-      - name: Signing key from Google Drive
+      - name: Prepare signing key from GitHub Secrets
         if: steps.on.outputs.on == 'true'
         run: |
           pip install -q cryptography
-          python3 songdiary/tools/drive_apk.py key --out-dir "$RUNNER_TEMP/sign"
+          mkdir -p "$RUNNER_TEMP/sign"
+          printf '%s' "$SONGDIARY_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/sign/release.p12"
+          printf '%s' "$SONGDIARY_STOREPASS" > "$RUNNER_TEMP/sign/storepass"
+          chmod 600 "$RUNNER_TEMP/sign/release.p12" "$RUNNER_TEMP/sign/storepass"
 
       # every build is a newer version. The name (0.0.<run>) is only shown to people; the app and
       # Android compare the code (the APK's versionCode), which must stay above 122, the last build
@@ -84,6 +86,7 @@ jobs:
           if git fetch -q --depth 1 origin songdiary-ota; then git worktree add -q "$ota" FETCH_HEAD && git -C "$ota" switch -q -C songdiary-ota
           else git worktree add -q --orphan -b songdiary-ota "$ota"; fi
           msg="$(git log -1 --format=%s | cut -c1-120)"
+          echo "msg=$msg" >> "$GITHUB_OUTPUT"
           python3 songdiary/tools/ci_release.py --www songdiary/www --p12 "$RUNNER_TEMP/sign/release.p12" \
             --storepass-file "$RUNNER_TEMP/sign/storepass" --version "$name" --code "$code" \
             --min-apk "$SONGDIARY_MIN_APK" --out "$ota" --note "$msg"
@@ -98,7 +101,7 @@ jobs:
           export SONGDIARY_VERSION_NAME="${{ steps.ver.outputs.name }}" SONGDIARY_VERSION_CODE="${{ steps.ver.outputs.code }}"
           export SONGDIARY_KEYSTORE="$RUNNER_TEMP/sign/release.p12" SONGDIARY_STOREPASS="$(cat "$RUNNER_TEMP/sign/storepass")"
           (cd android && ./gradlew --stacktrace assembleRelease)
-          apk="$RUNNER_TEMP/노래일기-${{ steps.ver.outputs.name }}.apk"
+          apk="$RUNNER_TEMP/soridiary-${{ steps.ver.outputs.name }}.apk"
           cp android/app/build/outputs/apk/release/app-release.apk "$apk"
           ls -la "$apk"
           echo "apk=$apk" >> "$GITHUB_OUTPUT"
@@ -112,13 +115,13 @@ jobs:
           git -C "$ota" config user.name "github-actions[bot]"
           git -C "$ota" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C "$ota" add -A
-          git -C "$ota" commit -q -m "노래일기 ${{ steps.ver.outputs.name }} (code ${{ steps.ver.outputs.code }}) from ${GITHUB_SHA::7}"
+          git -C "$ota" commit -q -m "소리일기 ${{ steps.ver.outputs.name }} (code ${{ steps.ver.outputs.code }}) from ${GITHUB_SHA::7}"
           for wait in 15 45 90 180 0; do
             if git -C "$ota" push -q origin songdiary-ota; then echo "in-app update ${{ steps.ver.outputs.name }} published"; exit 0; fi
             [ "$wait" -gt 0 ] || break
             echo "::warning::push refused, trying again in ${wait}s"; sleep "$wait"
           done
-          echo "::error::GitHub refused the in-app update push 5 times; the APK still goes to Drive"; exit 1
+          echo "::error::GitHub refused the in-app update push 5 times; the APK still goes to Releases"; exit 1
 
       # the APK goes out even when the in-app update couldn't be published
       - uses: actions/upload-artifact@v4
@@ -128,9 +131,19 @@ jobs:
           path: ${{ steps.build.outputs.apk }}
           retention-days: 7
 
-      - name: Upload APK to Google Drive
+      - name: Publish APK to GitHub Releases
         if: always() && steps.on.outputs.on == 'true' && steps.build.outcome == 'success'
-        run: python3 songdiary/tools/drive_apk.py upload --file "${{ steps.build.outputs.apk }}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER_NAME: ${{ steps.ver.outputs.name }}
+          VER_CODE: ${{ steps.ver.outputs.code }}
+          VER_MSG: ${{ steps.ver.outputs.msg }}
+          APK_PATH: ${{ steps.build.outputs.apk }}
+        run: |
+          gh release create "v${VER_NAME}" "$APK_PATH" \
+            --latest \
+            --title "소리일기 ${VER_NAME} (code ${VER_CODE})" \
+            --notes "$VER_MSG"
 
       - name: Remove the key
         if: always()

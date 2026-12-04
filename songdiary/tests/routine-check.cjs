@@ -175,7 +175,7 @@ async function main() {
   check(lyMerge.status === '완성', 'the rest of that song still comes from the newer phone');
   check(lyMerge.emptied === '', 'an emptied 가사 노트 stays empty against an older copy');
 
-  // ---------- 골고루: review picks and 유지 ----------
+  // ---------- 골고루: PDF-compliant axis-balanced review picks and 유지 ----------
   const picks = await page.evaluate(() => {
     const P = Practice, d = '2026-10-12';
     const log = { 5: { a: '2026-10-05' }, 6: { a: '2026-09-01' }, 14: { a: '2026-09-10' }, 15: { a: '2026-09-15' }, 16: { a: '2026-09-20' }, 17: { s: '2026-10-01' } };
@@ -184,25 +184,31 @@ async function main() {
     const keepLog = { 26: { a: '2026-10-01' } }, keepR = {};
     for (let no = 17; no <= 26; no++) keepR[no] = { last: no === 19 ? '2026-09-01' : '2026-10-0' + (no % 9 + 1) };
     const keepR2 = JSON.parse(JSON.stringify(keepR));
-    keepR2[19] = { last: d, prev: '2026-09-01' }; /* today's 유지 exercise, sung already */
+    keepR2[23] = { last: d, prev: '2026-10-06' }; /* today's axis-balanced 유지 exercise (morph), sung already */
     return {
       two: P.reviewPicks(log, rounds, 17, d, 2), one: P.reviewPicks(log, rounds, 17, d, 1), none: P.reviewPicks(log, rounds, 17, d, 0),
       noMain: P.reviewPicks(log, rounds, 15, d, 3),
       early: P.reviewPicks(early, earlyR, 8, d, 2),
-      today: P.reviewPicks({ 14: { a: '2026-09-01' }, 15: { a: '2026-09-05' } }, { 14: { last: d, prev: '2026-10-11' }, 15: { last: '2026-10-05' } }, 17, d, 1),
+      today: P.reviewPicks({ 15: { a: '2026-09-01' }, 16: { a: '2026-09-05' } }, { 15: { last: d, prev: '2026-10-11' }, 16: { last: '2026-10-05' } }, 20, d, 1),
       fresh: P.reviewPicks({ 14: { a: d }, 15: { a: '2026-09-05' } }, {}, 17, d, 2),
       tie: P.reviewPicks({ 18: { a: '2026-09-01' }, 15: { a: '2026-09-01' } }, null, 20, d, 2),
-      keep: P.keeping({ cur: 26, log: keepLog }), notKeep: P.keeping({ cur: 26, log: {} }), keepPick: P.keepPick(keepLog, keepR, d), keepPick2: P.keepPick(keepLog, keepR2, d)
+      keep: P.keeping({ cur: 26, log: keepLog }), notKeep: P.keeping({ cur: 26, log: {} }), keepPick: P.keepPick(keepLog, keepR, d), keepPick2: P.keepPick(keepLog, keepR2, d),
+      multiAxis: P.reviewPicks(
+        { 15: { a: '2026-09-01' }, 19: { a: '2026-09-05' }, 20: { a: '2026-09-10' } },
+        { 15: { last: '2026-09-20' }, 19: { last: '2026-10-01' }, 20: { last: '2026-10-05' } },
+        17, d, 2
+      )
     };
   });
-  check(JSON.stringify(picks.two) === '[6,15]', '5~13 come back only after two weeks away; then the least recently sung');
-  check(JSON.stringify(picks.one) === '[6]' && picks.none.length === 0, 'the level decides how many reviews');
-  check(!picks.noMain.includes(15), 'today’s own exercise is never a review');
-  check(JSON.stringify(picks.early) === '[6,7]', 'before 14번 is mastered, 5~13 rotate by least recent');
-  check(JSON.stringify(picks.today) === '[15]', 'an exercise sung today is ordered by the day before (prev)');
+  check(JSON.stringify(picks.two) === '[15,14]', 'Part 2 excludes temporary 5~13 crutches (PDF p.50/56) and picks least recently sung Part 2 exercises: ' + JSON.stringify(picks.two));
+  check(JSON.stringify(picks.one) === '[15]' && picks.none.length === 0, 'the level decides how many reviews');
+  check(!picks.noMain.includes(15) && !picks.noMain.includes(5) && !picks.noMain.includes(6), 'today’s own exercise and Part 1 crutches are never reviewed in Part 2');
+  check(JSON.stringify(picks.multiAxis) === '[19,20]', 'multi-axis 골고루 picks unused bridge/vowel axes ahead of same-axis closure (15) when main is closure (17): ' + JSON.stringify(picks.multiAxis));
+  check(JSON.stringify(picks.early) === '[5,7]', 'before 14번 is mastered, 5~13 balance axes and melody shapes (5 closure+rep before 6 arp15 when main is 8 vowel+arp15): ' + JSON.stringify(picks.early));
+  check(JSON.stringify(picks.today) === '[16]', 'an exercise sung today is ordered by the day before (prev)');
   check(JSON.stringify(picks.fresh) === '[15]', 'an exercise mastered today is not reviewed the same day');
   check(JSON.stringify(picks.tie) === '[15,18]', 'ties go to the lower number');
-  check(picks.keep && !picks.notKeep && picks.keepPick === 19 && picks.keepPick2 === 19, '유지 mode rotates to the least recently sung of 17~26 and keeps it all day');
+  check(picks.keep && !picks.notKeep && picks.keepPick === 23 && picks.keepPick2 === 23, '유지 mode rotates to the least-recently-practiced Part-2 axis and keeps it all day: ' + JSON.stringify([picks.keepPick, picks.keepPick2]));
 
   // ---------- 오늘의 강도 on today's screen ----------
   await page.evaluate(() => {

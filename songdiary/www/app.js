@@ -153,7 +153,7 @@ const THEMES = [['auto', '폰 설정 따라'], ['light', '밝게'], ['dark', '�
 const { Store, makeZip, readZip, Files, App: Native, Net, safeName } = window.SD;
 const SS = window.SongSearch;
 const SK = window.ScaleKit;
-const SCALE_LO = 36, SCALE_HI = 72; /* 0옥 도 … 3옥 도: keys you can start a scale from */
+const SCALE_LO = 36, SCALE_HI = 79; /* 0옥 도 … 3옥 솔: keys you can start a scale from (covers Soprano Ex 25 G5) */
 const SCALE_TOP = 96; /* the highest note an exercise may reach (꼭대기 음) */
 const PR = window.Practice;
 const SORE = ['쉰 소리', '따가움', '긁힘'];
@@ -176,7 +176,7 @@ const S = {
 function defaultSettings() {
   return { v: 2, title: '나의 소리일기', drills: DEFAULT_DRILLS.map(d => ({ ...d })), tags: DEFAULT_TAGS.slice(), sound: true, haptic: true, theme: 'auto', reminder: { on: false, h: 20, m: 0 }, autoBackup: true, songSearch: true, scale: normScale(null), routine: null, book: normBook(null), rounds: {}, plan: normPlan(null), songs: [], updatedAt: 0 };
 }
-/* scale practice: chosen exercise, speed, starting chord, last key pressed, your own exercises */
+/* scale practice: chosen exercise, speed, starting chord, room ambience, voice part, last key pressed, your own exercises */
 function normScale(x) {
   x = x && typeof x === 'object' ? x : {};
   const custom = Array.isArray(x.custom) ? x.custom.filter(c => c && c.id && Array.isArray(c.steps) && c.steps.length >= 2).slice(0, 30)
@@ -184,10 +184,11 @@ function normScale(x) {
   const pat = typeof x.pat === 'string' && (SK.BOOK.concat(SK.PRESETS).some(p => p.id === x.pat) || custom.some(c => c.id === x.pat)) ? x.pat : 'b01';
   /* auto: one press goes up a semitone at a time to top (꼭대기 음, the exercise's highest note) and back down */
   const top = x.top == null ? 72 : clampInt(x.top, SCALE_LO + 2, SCALE_TOP, 72);
-  /* starts: the 시작 음 you chose per exercise; without one a book exercise starts where the book has a tenor start */
+  /* starts: the 시작 음 you chose per exercise; without one a book exercise starts where the book has this voice's start */
   const starts = {};
   if (x.starts && typeof x.starts === 'object') for (const k in x.starts) if (/^[\w-]{1,40}$/.test(k) && Object.keys(starts).length < 80) starts[k] = clampInt(x.starts[k], SCALE_LO, SCALE_HI, 48);
-  return { pat, bpm: x.tempoVersion !== 2 && x.bpm === 100 ? 80 : clampInt(x.bpm, 40, 220, 80), tempoVersion: 2, direction: x.direction === 'down' ? 'down' : 'updown', chord: x.chord !== false, echo: !!x.echo, root: clampInt(x.root, SCALE_LO, SCALE_HI, 48), auto: x.auto !== false, top, voice: 'tenor', starts, custom };
+  const voice = SK.voiceOf ? SK.voiceOf(x.voice).k : 'tenor';
+  return { pat, bpm: x.tempoVersion !== 2 && x.bpm === 100 ? 80 : clampInt(x.bpm, 40, 220, 80), tempoVersion: 2, direction: x.direction === 'down' ? 'down' : 'updown', chord: x.chord !== false, echo: !!x.echo, reverb: x.reverb !== false, root: clampInt(x.root, SCALE_LO, SCALE_HI, 48), auto: x.auto !== false, top, voice, starts, custom };
 }
 /* 책 진도: the book exercise you are on, and its practice log (시작한 날 s / 해낸 날 a) per exercise number */
 function normBook(b) {
@@ -236,13 +237,14 @@ function normRounds(r, book) {
   if (log && typeof log === 'object') for (const k in log) if (ownKey(log, k) && log[k] && typeof log[k] === 'object') add(k, { last: log[k].last, n: log[k].n });
   return out;
 }
-/* 오늘의 강도 (practice.js LEVELS); at: when it was picked, so phones keep the latest pick. other keys a newer app adds stay */
+/* 오늘의 강도 & 약점 집중 (practice.js LEVELS, WEAKNESSES); at: when it was picked, so phones keep the latest pick. */
 function normPlan(p) {
   p = p && typeof p === 'object' && !Array.isArray(p) ? p : {};
   const o = {};
-  for (const k in p) if (k !== 'level' && k !== 'at') o[k] = p[k];
+  for (const k in p) if (ownKey(p, k) && k !== 'level' && k !== 'at' && k !== 'focus' && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') o[k] = p[k];
   o.level = PR.levelOf(p.level) ? p.level : 'base';
   o.at = Number.isFinite(+p.at) && +p.at > 0 ? +p.at : 0;
+  o.focus = p.focus === 'auto' ? 'auto' : (PR.weaknessOf && PR.weaknessOf(p.focus) ? p.focus : '');
   return o;
 }
 /* 노래 전 루틴: start = 히싱 1주차 첫날; hiss / pant = the user's own 히싱·개호흡 items that joined ② 호흡 */
@@ -1713,79 +1715,58 @@ const Synth = {
   nodes: [], timers: [], master: null, seq: 0, onAbort: null,
   /* starts loading the piano so the first note is already the real one */
   prepare() { const ctx = Sound.get(); if (ctx) Piano.load(ctx).catch(() => {}); },
-  /* a recorded piano note: held for dur, then the damper falls (a short release) */
-  sample(ctx, midi, t, dur, vol) {
-    const k = Piano.near(midi), src = ctx.createBufferSource(), g = ctx.createGain();
-    src.buffer = Piano.get(midi, vol);
-    src.playbackRate.value = Math.pow(2, (midi - k) / 12);
-    src.connect(g); g.connect(this.out(ctx));
-    const v = vol * 2.8;
-    g.gain.setValueAtTime(v, t);
-    g.gain.setValueAtTime(v, t + dur);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur + 0.16);
-    src.start(t, 0); src.stop(t + dur + 0.18);
-    this.nodes.push({ g, os: [src], t, end: t + dur + 0.18 });
+  /* a recorded piano note: clickless attack, held for dur, then register-adaptive damper release */
+  sample(ctx, midi, t, dur, vol, isLast = false) {
+    const h = Piano.scheduleNote(ctx, this.out(ctx), midi, t, dur, vol, isLast);
+    if (!h) return false;
+    this.nodes.push(h);
     if (this.nodes.length > 80) this.nodes = this.nodes.filter(n => n.end > ctx.currentTime);
+    return true;
   },
   out(ctx) {
     if (!this.master || this.master.context !== ctx) {
-      const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -8; comp.ratio.value = 1.8; comp.knee.value = 12; comp.attack.value = 0.015; comp.release.value = 0.18;
-      this.master = ctx.createGain(); this.master.gain.value = 0.9;
-      this.master.connect(comp); comp.connect(ctx.destination);
+      if (this.master && this.master.dispose) try { this.master.dispose(); } catch (e) { /* ignore */ }
+      const rev = !S.settings || !S.settings.scale || S.settings.scale.reverb !== false;
+      this.master = Object.assign({ context: ctx }, Piano.createMaster(ctx, { reverb: rev }));
     }
-    return this.master;
+    return this.master.input;
   },
-  tone(ctx, midi, t, dur, vol) {
-    if (!Piano.get(midi, vol)) return false;
-    this.sample(ctx, midi, t, dur, vol);
-    return true;
+  setReverb(on) { if (this.master && this.master.setReverb) this.master.setReverb(on); },
+  tone(ctx, midi, t, dur, vol, isLast = false) {
+    return this.sample(ctx, midi, t, dur, vol, isLast);
   },
-  /* a soft tick for the sing-back beats */
-  tick(ctx, t) {
-    const o = ctx.createOscillator(), g = ctx.createGain();
-    o.frequency.value = 1760; o.connect(g); g.connect(this.out(ctx));
-    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.05, t + 0.004); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
-    o.start(t); o.stop(t + 0.06);
-    this.nodes.push({ g, os: [o], t, end: t + 0.06 });
+  /* warm acoustic woodblock tap for the sing-back beats (accented on downbeats) */
+  tick(ctx, t, accent = false) {
+    const h = Piano.scheduleWoodblock(ctx, this.out(ctx), t, accent);
+    if (h) this.nodes.push(h);
   },
   /* one tone sliding through notes (the book's 'squeaky door' inflection): midis[i] is reached at times[i] */
   glideTone(ctx, midis, times, end, vol) {
-    if (Piano.get(midis[0], vol)) {
-      /* the piano recording itself slides (its speed follows the notes) */
-      const k = Piano.near(midis[0]), src = ctx.createBufferSource(), g = ctx.createGain(), rate = m => Math.pow(2, (m - k) / 12), t0 = times[0];
-      src.buffer = Piano.get(midis[0], vol);
-      src.playbackRate.setValueAtTime(rate(midis[0]), t0);
-      for (let i = 1; i < midis.length; i++) {
-        src.playbackRate.setValueAtTime(rate(midis[i - 1]), times[i - 1] + (times[i] - times[i - 1]) * 0.45);
-        src.playbackRate.exponentialRampToValueAtTime(rate(midis[i]), times[i]);
-      }
-      src.connect(g); g.connect(this.out(ctx));
-      g.gain.setValueAtTime(vol * 2.8, t0); g.gain.setValueAtTime(vol * 2.8, end); g.gain.exponentialRampToValueAtTime(0.0001, end + 0.16);
-      src.start(t0, 0); src.stop(end + 0.18);
-      this.nodes.push({ g, os: [src], t: t0, end: end + 0.18 });
-      return;
-    }
+    const h = Piano.scheduleGlide(ctx, this.out(ctx), midis, times, end, vol);
+    if (h) this.nodes.push(h);
   },
   async one(midi, dur = 0.5, vol = 0.25, when = 0) {
     const ctx = Sound.get(), seq = this.seq;
     if (!ctx) return;
     try { await Piano.load(ctx, [midi], vol); } catch (e) { return; }
-    if (this.seq === seq) this.tone(ctx, midi, ctx.currentTime + when + 0.015, dur, vol);
+    if (this.seq === seq) this.tone(ctx, midi, ctx.currentTime + when + 0.015, dur, vol, false);
   },
   /* steps: semitones above root. onStep(i, pass) as each note is heard — pass 'play' for the piano, 'sing' for
      the sing-back beats (echo); onEnd(finished) after the last one (true), or when the playback is cut off (false).
-     d / tie / st / glide: a book exercise's rhythm (see scales.js); without d every note is a beat. Resolves false if no sound. */
-  async play(root, steps, { bpm, chord, echo, onStep, onEnd, d, tie, st, glide }) {
+     d / tie / st / glide: a book exercise's rhythm (see scales.js); without d every note is a beat.
+     nextRoot: optional root of the upcoming automatic round, silently prefetched while this round plays. */
+  async play(root, steps, { bpm, chord, echo, onStep, onEnd, d, tie, st, glide, nextRoot }) {
     this.stop();
     const my = ++this.seq;
     const ctx = Sound.get();
     if (!ctx) return false;
     if (ctx.state !== 'running') { try { await ctx.resume(); } catch (e) { /* ignore */ } }
     if (my !== this.seq) return false; /* stopped or replaced while the audio was waking up */
+    const midis = steps.map(s => root + s);
+    const loadNotes = glide ? [Piano.glideSampleMidi(midis), midis[0]].filter(m => m != null) : midis;
     /* Wait for the actual notes, rather than changing to a cheap oscillator if decoding is slow. */
     try {
-      await Promise.all([Piano.load(ctx, steps.map(s => root + s), 0.27), chord ? Piano.load(ctx, [root, root + 3, root + 4, root + 7], 0.13) : Promise.resolve()]);
+      await Promise.all([Piano.load(ctx, loadNotes, 0.27), chord ? Piano.load(ctx, [root, root + 3, root + 4, root + 7], 0.13) : Promise.resolve()]);
     } catch (e) {
       if (my === this.seq) { toast('피아노 소리를 준비하지 못했어요. 다시 눌러 주세요.'); if (onEnd) onEnd(false); }
       return false;
@@ -1795,9 +1776,11 @@ const Synth = {
     const lat = ctx.outputLatency || ctx.baseLatency || 0; /* highlights follow what is heard, not what is scheduled */
     const at = t => Math.max(0, (t + lat - ctx.currentTime) * 1000);
     let t0 = ctx.currentTime + 0.08;
+    const dest = this.out(ctx);
     if (chord) {
       const minor = steps.some(s => mod12(s) === 3) && !steps.some(s => mod12(s) === 4);
-      [0, minor ? 3 : 4, 7].forEach(o => this.tone(ctx, root + o, t0, beat * 1.7, 0.13));
+      const hs = Piano.scheduleChord(ctx, dest, root, [0, minor ? 3 : 4, 7], t0, beat * 1.7, 0.13);
+      if (hs && hs.length) this.nodes.push(...hs);
       t0 += beat * 2.2;
     }
     /* when each note starts and how many beats it lasts */
@@ -1807,22 +1790,31 @@ const Synth = {
     steps.forEach((off, i) => { starts.push(pos); pos += len(i); });
     const held = i => !!(tie && tie.includes(i)); /* goes on from the note before: no new strike */
     const last = steps.length - 1;
-    if (glide) this.glideTone(ctx, steps.map(x => root + x), starts.map(b => t0 + b * beat), t0 + (pos - 0.2) * beat + LAST_HOLD, 0.24);
+    if (glide) this.glideTone(ctx, midis, starts.map(b => t0 + b * beat), t0 + (pos - 0.2) * beat + LAST_HOLD, 0.24);
     steps.forEach((off, i) => {
       const t = t0 + starts[i] * beat;
       if (!glide && !held(i)) {
         let sound = len(i), j = i + 1;
         for (; held(j); j++) sound += len(j);
         const dur = st && st.includes(i) ? Math.min(sound, 1) * 0.45 : sound * 0.94;
-        this.tone(ctx, root + off, t, dur * beat + (j - 1 === last ? LAST_HOLD : 0), 0.27);
+        const isLast = j - 1 === last;
+        const vol = Piano.phraseVol(0.27, i, steps, d);
+        this.tone(ctx, root + off, t, dur * beat + (isLast ? LAST_HOLD : 0), vol, isLast);
       }
       this.timers.push(setTimeout(() => onStep && onStep(i, 'play'), at(t)));
     });
     let end = t0 + pos * beat + LAST_HOLD + 0.18;
     if (echo) {
       const s0 = end + beat * 0.6;
-      steps.forEach((off, i) => { const t = s0 + starts[i] * beat; if (!held(i)) this.tick(ctx, t); this.timers.push(setTimeout(() => onStep && onStep(i, 'sing'), at(t))); });
+      steps.forEach((off, i) => { const t = s0 + starts[i] * beat; if (!held(i)) this.tick(ctx, t, i % 3 === 0); this.timers.push(setTimeout(() => onStep && onStep(i, 'sing'), at(t))); });
       end = s0 + pos * beat;
+    }
+    /* Silently pre-decode the next automatic round while this round plays, preventing inter-round decode stutter */
+    if (nextRoot != null && typeof Piano.prefetch === 'function') {
+      const nextMidis = steps.map(s => nextRoot + s);
+      const nextLoad = glide ? [Piano.glideSampleMidi(nextMidis), nextMidis[0]].filter(m => m != null) : nextMidis;
+      Piano.prefetch(ctx, nextLoad, 0.27);
+      if (chord) Piano.prefetch(ctx, [nextRoot, nextRoot + 3, nextRoot + 4, nextRoot + 7], 0.13);
     }
     this.onAbort = onEnd ? () => onEnd(false) : null;
     this.timers.push(setTimeout(() => { this.timers = []; this.onAbort = null; if (onEnd) onEnd(true); }, at(end)));
@@ -1916,19 +1908,42 @@ function drillPat(date, id) {
   for (let i = 0; i < rt.ph.length; i++) { before += rt.ph[i][1]; if (done < before) return rt.pats[i]; }
   return rt.pats[rt.pats.length - 1];
 }
-/* ---------- 오늘의 강도 and 골고루 (practice.js LEVELS, reviewPicks) ---------- */
+/* ---------- 오늘의 강도, 약점 맞춤 and 골고루 (practice.js LEVELS, WEAKNESSES, AXES, reviewPicksDetailed) ---------- */
 const BOOK_RT = PR.ITEMS.find(x => x.book);
 const bookItem = () => S.settings.drills.find(d => d.id === BOOK_RT.id) || null;
 /* a day after a sore throat (멈춤 규칙 2) is 가볍게 without changing the setting */
 const planLevel = date => (restDay(date) ? PR.LEVEL.light : PR.levelOf(S.settings.plan.level) || PR.LEVEL.base);
-/* ④ for a day: its exercise (the one you are on; in 유지 the least recently sung of 17~26), how many times,
-   and the 잘 돼요 exercises reviewed once each after it */
+/* active vocal weakness focus for `date`: explicit user pick, or top diary-detected weakness when set to 'auto' */
+function activeFocus(date) {
+  const f = S.settings.plan && S.settings.plan.focus;
+  if (!f) return '';
+  if (f === 'auto') {
+    const det = PR.detectWeaknesses ? PR.detectWeaknesses(S.days, date, 14) : [];
+    return det.length ? det[0].k : '';
+  }
+  return PR.weaknessOf && PR.weaknessOf(f) ? f : '';
+}
+function setFocus(k, after) {
+  const val = k === 'auto' ? 'auto' : (PR.weaknessOf && PR.weaknessOf(k) ? k : '');
+  if (S.settings.plan.focus === val) { if (after) after(); return; }
+  S.settings.plan = Object.assign({}, S.settings.plan, { focus: val, at: Date.now() });
+  const t = bookItem();
+  if (t) applyTargetToday(t.id, dayTarget(t, todayStr()));
+  touchSettings(); softRender();
+  if (after) after();
+}
+/* ④ for a day: main exercise (current progression or axis-balanced 유지), reps,
+   and axis-balanced / weakness-targeted auxiliary reviews */
 function bookPlan(date) {
   const B = S.settings.book, lv = planLevel(date), t = bookItem();
-  const keep = PR.keeping(B), main = keep ? PR.keepPick(B.log, S.settings.rounds, date) : bookNow().no;
+  const focus = activeFocus(date);
+  const keep = PR.keeping(B), main = keep ? PR.keepPick(B.log, S.settings.rounds, date, { focus }) : bookNow().no;
   const reps = Math.max(1, Math.min(99, (t ? t.target : BOOK_RT.target) + lv.reps - BOOK_RT.target));
-  const reviews = PR.reviewPicks(B.log, S.settings.rounds, main, date, lv.review);
-  return { lv, keep, main, reps, reviews, target: Math.min(99, reps + reviews.length) };
+  const reviewDetails = PR.reviewPicksDetailed
+    ? PR.reviewPicksDetailed(B.log, S.settings.rounds, main, date, lv.review, { focus, cur: B.cur })
+    : PR.reviewPicks(B.log, S.settings.rounds, main, date, lv.review).map(no => ({ no, kind: 'balance', reason: '복습' }));
+  const reviews = reviewDetails.map(r => r.no);
+  return { lv, keep, main, reps, reviews, reviewDetails, focus, target: Math.min(99, reps + reviews.length) };
 }
 /* the exercise of each ④ check in order; a day's count (fixed once the day starts) trims or pads it */
 function bookSlots(plan, target) {
@@ -1954,11 +1969,16 @@ function vowelAt(bk) {
 }
 const vowelTxt = bk => (bk && bk.v && bk.v.length > 1 ? ` (${bk.v[vowelAt(bk)][0]}) ${bk.v[vowelAt(bk)][1]}` : '');
 const exTxt = (no, reps) => { const bk = SK.BOOK[no - 1]; return `${bk.name}(${no}번)${vowelTxt(bk)} ×${reps}${bk.dir === 'down' ? ' ▼' : ''}`; };
-/* '20번 (b) 음 → 오 ×3 + 복습 17번 ×1' */
+/* '20번 (b) 음 → 오 ×3 + 복습 17번 ×1' or '+ 약점 맞춤 25번 ×1' */
 function bookLine(date, target) {
   const plan = bookPlan(date), sl = bookSlots(plan, target);
   const mainN = sl.filter(n => n === plan.main).length, rev = sl.filter(n => n !== plan.main);
-  return (plan.keep ? '유지 ' : '') + exTxt(plan.main, mainN) + rev.map(n => ` + 복습 ${exTxt(n, 1)}`).join('');
+  const detailOf = no => (plan.reviewDetails || []).find(r => r.no === no);
+  return (plan.keep ? '유지 ' : '') + exTxt(plan.main, mainN) + rev.map(n => {
+    const rd = detailOf(n);
+    const lbl = rd && rd.kind === 'weak' ? (rd.temporary ? '단기 교정' : '약점 맞춤') : '복습';
+    return ` + ${lbl} ${exTxt(n, 1)}`;
+  }).join('');
 }
 /* the piano's way through the warm-ups and ④: up and back, or down only, from the highest note ('꼭대기 음' in the data) */
 const autoTxt = () => { const T = S.settings.scale; return T.auto ? ` · ${T.direction === 'down' ? '위에서 내려오기 · ' : ''}가장 높은 음 ${noteName(T.top)}` : ''; };
@@ -2014,7 +2034,141 @@ function LevelSeg(date, after) {
   const rest = restDay(date), lv = planLevel(date);
   return h('div', { class: 'lv-row' }, h('span', { class: 'lbl' }, '오늘의 강도'),
     h('div', { class: 'seg lv-seg', role: 'group', 'aria-label': '오늘의 강도' }, PR.LEVELS.map(l => segBtn(l.name, l.k === S.settings.plan.level, () => setLevel(l.k, after), `lv-${l.k}`))),
-    h('p', { class: 'hint lv-hint' + (rest ? ' warn' : '') }, rest ? '목 상태가 낮았던 다음 날이라 오늘은 저절로 가볍게예요 (설정은 그대로)' : lv.text));
+    h('p', { class: 'hint lv-hint' + (rest ? ' warn' : '') }, rest ? '어제 목 상태가 낮아 오늘은 저절로 가볍게예요 · ①~③ 몸풀기만 해요 (설정은 그대로)' : lv.text));
+}
+/* Condition-aware warm-up notice (shown when throat symptoms or low condition call for gentler warm-ups) */
+function ConditionTip(date) {
+  if (!PR.conditionAdvice) return null;
+  const e = S.days[date];
+  const adv = PR.conditionAdvice(e, S.days[addDays(date, -1)]);
+  const hasThroat = !!(e && Array.isArray(e.throat) && e.throat.length);
+  if (!adv || adv.level === 'ok' || (adv.level === 'rest' && restDay(date) && !hasThroat)) return null;
+  return h('div', { class: 'cond-tip ' + adv.level, role: 'note' },
+    h('b', null, adv.title),
+    h('ul', null, adv.tips.slice(0, 3).map(t => h('li', null, t))));
+}
+/* 5-axis 7-day balanced vocal coverage strip */
+function AxisBalanceBar(date) {
+  if (!PR.axisCoverage) return null;
+  const cov = PR.axisCoverage(S.settings.book.log, S.settings.rounds, S.days, date, 7);
+  const plan = bookPlan(date);
+  const todayAxes = new Set(['sovt']);
+  const addAx = no => { const m = PR.exerciseMeta && PR.exerciseMeta(no); if (m) todayAxes.add(m.axis); };
+  if (!restDay(date)) { addAx(plan.main); plan.reviews.forEach(addAx); }
+  const covered = cov.axes.filter(a => !a.stale).length;
+  return h('div', { class: 'ax-box', 'aria-label': `최근 7일 발성 영역 균형: 5개 중 ${covered}개 연습` },
+    h('div', { class: 'ax-head' }, h('b', null, '최근 7일 골고루'), h('span', { class: 'sp' }), h('span', null, `${covered}/5 영역 · 보라색은 오늘 계획`)),
+    h('div', { class: 'ax-grid' }, cov.axes.map(a => {
+      const isToday = todayAxes.has(a.k), pct = Math.min(100, a.count * 34);
+      return h('div', { class: 'ax-cell' + (!a.stale ? ' done' : '') + (isToday ? ' today' : '') },
+        h('span', null, a.short),
+        h('i', null, h('b', { style: `width:${pct}%` })),
+        h('small', null, a.count ? `${a.count}회` : isToday ? '오늘' : '안 함'));
+    })));
+}
+/* Weakness focus selector bar + proactive diary-detected weakness suggestion */
+function WeaknessBar(date, after) {
+  if (!PR.WEAKNESSES || !PR.detectWeaknesses) return null;
+  const raw = S.settings.plan && S.settings.plan.focus;
+  const fk = activeFocus(date);
+  const w = fk ? PR.weaknessOf(fk) : null;
+  const detected = PR.detectWeaknesses(S.days, date, 14);
+  const topDet = detected.length ? detected[0] : null;
+  const topW = topDet ? PR.weaknessOf(topDet.k) : null;
+  if (w) {
+    return h('div', { class: 'wk-bar on' },
+      h('div', { class: 'wk-bar-t' },
+        h('b', null, `약점 집중 · ${w.name}${raw === 'auto' ? ' (자동)' : ''}`),
+        h('small', null, `④ 보조 스케일과 ⑤ 노래 적용에 맞춤 연습이 들어가요`)),
+      h('div', { class: 'wk-bar-acts' },
+        h('button', { class: 'btn soft sm', 'data-fk': 'wk-guide', onclick: () => openWeaknessGuide(date, w.k, null, after) }, '바꾸기'),
+        h('button', { class: 'btn ghost sm', 'data-fk': 'wk-clear', onclick: () => { setFocus('', after); toast('골고루 균형 모드로 돌아왔어요'); } }, '해제')));
+  }
+  if (topW) {
+    return h('div', { class: 'wk-bar' },
+      h('div', { class: 'wk-bar-t' },
+        h('b', null, `최근 기록에서 ‘${topW.short}’ 발견`),
+        h('small', null, topDet.reason)),
+      h('div', { class: 'wk-bar-acts' },
+        h('button', { class: 'btn blue sm', 'data-fk': 'wk-apply-det', onclick: () => { setFocus(topW.k, after); toast(`‘${topW.name}’ 맞춤 스케일을 루틴에 반영했어요`); } }, '맞춤 반영'),
+        h('button', { class: 'btn soft sm', 'data-fk': 'wk-guide', onclick: () => openWeaknessGuide(date, topW.k, null, after) }, '약점별 추천')));
+  }
+  return h('div', { class: 'wk-bar' },
+    h('div', { class: 'wk-bar-t' },
+      h('b', null, '골고루 균형 모드'),
+      h('small', null, '5가지 발성 영역을 번갈아 복습해요 · 약점이 있으면 고를 수 있어요')),
+    h('div', { class: 'wk-bar-acts' },
+      h('button', { class: 'btn soft sm', 'data-fk': 'wk-guide', onclick: () => openWeaknessGuide(date, null, null, after) }, '약점별 추천')));
+}
+/* Interactive Weakness Prescription Sheet: maps all 7 vocal weaknesses to Seth Riggs PDF scales & Part 3 song transfer */
+function openWeaknessGuide(date = todayStr(), initialWeak = null, onPickScale = null, onChange = null) {
+  if (!PR.WEAKNESSES) return;
+  const detected = PR.detectWeaknesses ? PR.detectWeaknesses(S.days, date, 14) : [];
+  const curFocus = activeFocus(date);
+  let sel = (initialWeak && PR.weaknessOf(initialWeak) ? initialWeak : null)
+    || curFocus
+    || (detected.length ? detected[0].k : PR.WEAKNESSES[0].k);
+  const body = h('div', { class: 'wk-sheet' });
+  let s = null;
+  const openScale = no => {
+    const id = 'b' + String(no).padStart(2, '0');
+    closeSheet(s, true);
+    if (onPickScale) onPickScale(id);
+    else openScaleTrainer({ date, pat: id });
+  };
+  function draw() {
+    const w = PR.weaknessOf(sel) || PR.WEAKNESSES[0];
+    const isActive = curFocus === w.k || (S.settings.plan.focus === w.k);
+    const scaleRow = (no, badge) => {
+      const bk = SK.BOOK[no - 1];
+      if (!bk) return null;
+      return h('div', { class: 'wk-scale-row' },
+        h('div', { class: 'wk-scale-info' },
+          h('b', null, `${bk.no}번 ${bk.name}`, badge ? [' ', h('span', { class: badge === '단기 교정' ? 'wk-pill-temp' : 'pill' }, badge)] : null),
+          h('small', null, bk.good && bk.good[0] ? bk.good[0] : bk.sound)),
+        h('button', { class: 'btn soft sm', 'data-fk': `wk-play-${no}`, onclick: () => openScale(no) }, icon('piano', 16), '건반'));
+    };
+    const songList = (w.songEx || []).map(no => PR.SONG.find(x => x.no === no)).filter(Boolean);
+    body.replaceChildren(...[
+      detected.length ? h('div', { class: 'wk-auto' },
+        h('b', null, '최근 14일 일기에서 찾은 약점'),
+        h('div', { class: 'wk-auto-list' }, detected.slice(0, 3).map(d => {
+          const dw = PR.weaknessOf(d.k);
+          return dw ? h('button', { class: 'chip sm', 'aria-pressed': String(sel === dw.k), onclick: () => { sel = dw.k; draw(); } }, `${dw.short} (${d.count}건)`) : null;
+        }))) : null,
+      h('div', { class: 'wk-chips', role: 'group', 'aria-label': '약점 고르기' },
+        PR.WEAKNESSES.map(x => h('button', { class: 'chip sm', 'data-fk': `wk-chip-${x.k}`, 'aria-pressed': String(sel === x.k), onclick: () => { sel = x.k; draw(); } }, x.short))),
+      h('div', { class: 'wk-card' },
+        h('div', { class: 'wk-card-h' },
+          h('h4', null, w.name),
+          isActive ? h('span', { class: 'pill blue' }, '루틴 반영 중') : null),
+        h('p', { class: 'wk-card-sym' }, w.symptom),
+        h('p', { class: 'wk-card-why' }, h('b', null, '왜 이 연습인가요? '), w.why),
+        h('p', { class: 'hint' }, `연습 팁: ${w.tip} · 권장 빠르기: ${w.bpmHint}`),
+        w.caution ? h('p', { class: 'wk-caution' }, `주의: ${w.caution}`) : null,
+        h('span', { class: 'lbl' }, '핵심 스케일 (2부 스피치 레벨)'),
+        h('div', { class: 'wk-scales' }, (w.coreEx || []).map(no => scaleRow(no, ''))),
+        w.assistEx && w.assistEx.length ? h('span', { class: 'lbl' }, '단기 교정 · 연결 보조 (1부 · 편해지면 중단)') : null,
+        w.assistEx && w.assistEx.length ? h('div', { class: 'wk-scales' }, w.assistEx.map(no => scaleRow(no, no <= 11 ? '단기 교정' : '연결 보조'))) : null,
+        w.warmupEx && w.warmupEx.length ? h('span', { class: 'lbl' }, '추천 몸풀기 (③ 단계)') : null,
+        w.warmupEx && w.warmupEx.length ? h('div', { class: 'wk-scales' }, w.warmupEx.map(no => scaleRow(no, '몸풀기'))) : null,
+        songList.length ? h('div', { class: 'wk-song-row' },
+          h('span', { class: 'lbl' }, '노래에 적용 (3부):'),
+          ...songList.map(m => h('span', { class: 'pill' }, `${m.no}번 ${m.name}`)),
+          w.k === 'vowel' ? h('button', { class: 'link', onclick: () => { closeSheet(s, true); openPron(date, 'A'); } }, '발음 찾기 열기 ›') : null) : null),
+      h('button', {
+        class: isActive ? 'btn soft wide' : 'btn ink wide',
+        'data-fk': 'wk-toggle-focus',
+        onclick: () => {
+          if (isActive) { setFocus('', onChange); toast('약점 집중을 풀고 골고루 균형 모드로 돌렸어요'); }
+          else { setFocus(w.k, onChange); toast(`‘${w.name}’ 맞춤 스케일을 오늘 루틴에 반영했어요`); }
+          closeSheet(s, true);
+        }
+      }, isActive ? '약점 집중 해제 (골고루 균형 모드로)' : `‘${w.short}’ 약점을 오늘 루틴에 반영하기`)
+    ].filter(Boolean));
+  }
+  draw();
+  s = openSheet({ title: '약점별 맞춤 스케일', body, full: true });
 }
 /* 고음이 이미 잘 이어져요: from 5~13 straight to the “끼익” stage (14번) */
 function skipTo14() {
@@ -2047,13 +2201,13 @@ function openScaleTrainer(o = {}) {
   const date = o.date && o.date <= todayStr() ? o.date : todayStr();
   /* a routine item opens on its own exercise without changing the one you picked last */
   let curPat = o.pat && scalePats().some(p => p.id === o.pat) ? o.pat : T.pat;
-  /* 시작 음: yours for this exercise, else the book's tenor start, else the last key you pressed */
-  const bookStart = id => { const b = bookOf(id); return b ? b.t : null; };
+  /* 시작 음: yours for this exercise, else the book's printed pitch for your voice part, else the last key you pressed */
+  const bookStart = id => { const b = bookOf(id); return b ? (SK.voiceStart ? SK.voiceStart(b.no, T.voice) : b.t) : null; };
   const startFor = id => (T.starts[id] != null ? T.starts[id] : bookStart(id) != null ? bookStart(id) : T.root);
   /* from a routine item, the sound carries on from the last whole round ((a) → (b) → …) */
-  let base = startFor(curPat), root = base, step = -1, pass = '', playing = false, lastTop = null, sung = null, vi = o.drillId ? vowelAt(bookOf(curPat)) : 0;
-  let closed = false;
-  let run = null; /* 자동 오르내리기: { seq: the 도 of each round, i: the round playing } */
+  let base = startFor(curPat), root = base, step = -1, pass = '', playing = false, paused = false, lastTop = null, sung = null, vi = o.drillId ? vowelAt(bookOf(curPat)) : 0;
+  let closed = false, pauseTimer = 0;
+  let run = null; /* 자동 오르내리기: { seq: the 도 of each round, i: the round playing, forDrill: bool } */
   const stepAt = [];
   const pat = () => scalePats().find(p => p.id === curPat) || SK.BOOK[0];
   const span = () => Math.max(...pat().steps);
@@ -2064,30 +2218,111 @@ function openScaleTrainer(o = {}) {
   /* the book repeats 12·25 a semitone lower each time: 5 rounds down from the start, whatever the ceiling or direction */
   const downEx = () => { const b = bookOf(curPat); return !!(b && b.dir === 'down'); };
   const autoSeq = b => (downEx() ? SK.downSequence(b, SCALE_LO) : SK.roundSequence(b, limit(), T.direction));
-  const displayedRoot = () => !playing && T.auto && T.direction === 'down' && !downEx() ? Math.max(base, limit()) : root;
+  const displayedRoot = () => !playing && !paused && T.auto && T.direction === 'down' && !downEx() ? Math.max(base, limit()) : root;
   const reviseRun = changed => {
     if (!run || downEx()) return; /* going down keeps its way; a new start counts from the next play */
     const returning = T.direction === 'down' || (changed !== 'top' && run.seq[run.i + 1] < root);
     run.seq = run.seq.slice(0, run.i).concat(SK.roundSequence(base, limit(), T.direction, root, returning));
   };
-  /* exercise chips in rows: the book's two parts, then the basic ones and yours */
+  /* compact category tabs + single-row exercise chips so the keyboard & controls stay above the fold */
+  const catOf = id => { const b = bookOf(id); return b ? (b.part === 1 ? 'p1' : 'p2') : 'free'; };
+  let curCat = o.drillId ? 'rec' : catOf(curPat);
+  const catTabs = h('div', { class: 'sc-cats', role: 'group', 'aria-label': '스케일 분류' });
   const chipBox = h('div', { class: 'sc-rows' });
   const chipEls = new Map();
-  const chip = (p, label) => {
-    const sung2 = p.steps.map(SK.degName).join(' ');
+  const chip = (p, label, sub) => {
+    const sung2 = sub || p.steps.map(SK.degName).join(' ');
     const b = h('button', { class: 'chip sc-chip', 'aria-pressed': String(curPat === p.id), 'aria-label': `${label}: ${sung2}`, onclick: () => choose(p.id) }, h('b', null, label), h('small', { 'aria-hidden': 'true' }, sung2));
     chipEls.set(p.id, b);
     return b;
   };
-  const row = (title, kids) => h('div', { class: 'sc-row' }, h('span', { class: 'sc-row-t' }, title), h('div', { class: 'chips scroll sc-pats', role: 'group', 'aria-label': title }, kids));
+  const recItems = () => {
+    const seen = new Set(), list = [];
+    const push = (no, tag) => { const b = SK.BOOK[no - 1]; if (!b || seen.has(b.id)) return; seen.add(b.id); list.push([b, `${b.no} ${b.name}`, tag]); };
+    const pl = bookPlan(todayStr());
+    push(pl.main, pl.keep ? '오늘 유지' : '오늘 스케일');
+    (pl.reviewDetails || pl.reviews.map(no => ({ no, reason: '복습' }))).forEach(r => push(r.no, r.reason || '복습'));
+    const fk = activeFocus(todayStr());
+    const wk = fk && PR.weaknessOf ? PR.weaknessOf(fk) : null;
+    if (wk) { (wk.coreEx || []).concat(wk.assistEx || []).slice(0, 4).forEach(no => push(no, wk.short || wk.name)); }
+    [1, 2, 3, 4].forEach(no => push(no, '매일 몸풀기'));
+    return list;
+  };
   const drawChips = () => {
     chipEls.clear();
-    chipBox.replaceChildren(
-      ...[1, 2].map(n => row(`${SK.PARTS[n - 1].name} (${SK.PARTS[n - 1].range})`, SK.BOOK.filter(b => b.part === n).map(b => chip(b, `${b.no} ${b.name}`)))),
-      row('기본 · 내 스케일', SK.PRESETS.concat(T.custom).map(p => chip(p, p.name)).concat(h('button', { class: 'chip sc-chip again', onclick: () => { stop(); openScaleBuilder(null, afterBuild); } }, icon('plus', 15), '만들기'))));
+    const cats = [['rec', '추천·약점'], ['p1', '1부 연결'], ['p2', '2부 스피치'], ['free', '기본·직접']];
+    catTabs.replaceChildren(...cats.map(([k, lbl]) => h('button', { type: 'button', 'data-fk': `sc-cat-${k}`, 'aria-pressed': String(curCat === k), onclick: () => { curCat = k; drawChips(); showChip(); } }, lbl)));
+    let kids;
+    if (curCat === 'rec') {
+      kids = recItems().map(([b, lbl, tag]) => chip(b, lbl, tag)).concat(
+        PR.WEAKNESSES ? h('button', { class: 'chip sc-chip again', 'data-fk': 'sc-open-weak', onclick: () => openWeaknessGuide(date, null, id => { choose(id); }) }, icon('flag', 15), '약점별 추천') : null
+      ).filter(Boolean);
+    } else if (curCat === 'p1') {
+      kids = SK.BOOK.filter(b => b.part === 1).map(b => chip(b, `${b.no} ${b.name}`));
+    } else if (curCat === 'p2') {
+      kids = SK.BOOK.filter(b => b.part === 2).map(b => chip(b, `${b.no} ${b.name}`));
+    } else {
+      kids = SK.PRESETS.concat(T.custom).map(p => chip(p, p.name)).concat(h('button', { class: 'chip sc-chip again', onclick: () => { stop(); openScaleBuilder(null, afterBuild); } }, icon('plus', 15), '만들기'));
+    }
+    chipBox.replaceChildren(catTabs, h('div', { class: 'chips scroll sc-pats', role: 'group', 'aria-label': '스케일 고르기' }, kids));
   };
   const showChip = () => { const b = chipEls.get(curPat); if (b && b.parentNode) b.parentNode.scrollLeft = Math.max(0, b.offsetLeft - 24); };
-  /* the book's instructions, what to sing, and its practice log */
+
+  /* Live vocal cue & vowel switcher right above the keyboard (never buried in collapsed details).
+     drawCue() builds the DOM on pattern/vowel/plan changes; paintCue() only toggles the active vowel segment per note. */
+  const cueBox = h('div', { class: 'sc-cue' });
+  let cueSegs = [];
+  const paintCue = () => {
+    if (!cueSegs.length) return;
+    const bk = bookOf(curPat);
+    if (!bk || !SK.syllableAt) return;
+    const syl = SK.syllableAt(bk, vi, step);
+    const active = syl ? syl.active : -1;
+    cueSegs.forEach((el, idx) => el.classList.toggle('on', active === idx));
+  };
+  const drawCue = () => {
+    const p = pat(), bk = bookOf(p.id);
+    cueSegs = [];
+    if (!bk) {
+      const desc = typeof p.good === 'string' ? p.good : '';
+      cueBox.hidden = !desc;
+      if (desc) cueBox.replaceChildren(
+        h('div', { class: 'sc-cue-top' }, h('span', { class: 'sc-cue-name' }, p.name)),
+        h('p', { class: 'sc-cue-caut' }, desc));
+      else cueBox.replaceChildren();
+      return;
+    }
+    cueBox.hidden = false;
+    const plan = bookPlan(todayStr());
+    const roleTag = bk.no < PR.BOOK_FIRST ? h('span', { class: 'pill' }, '매일 몸풀기')
+      : bk.role === 'temporary' ? h('span', { class: 'wk-pill-temp' }, '단기 교정')
+      : bk.role === 'rescue' ? h('span', { class: 'wk-pill-temp' }, '연결 보조')
+      : plan.main === bk.no ? h('span', { class: 'pill blue' }, plan.keep ? '오늘 유지' : '오늘 스케일')
+      : plan.reviews.includes(bk.no) ? h('span', { class: 'pill blue' }, '오늘 보조') : null;
+    const syl = SK.syllableAt ? SK.syllableAt(bk, vi, step) : null;
+    let vRow = null;
+    if (syl && syl.parts.length) {
+      const segNodes = [];
+      syl.parts.forEach((part, idx) => {
+        if (idx > 0) segNodes.push(h('span', { class: 'sc-cue-arr', 'aria-hidden': 'true' }, '→'));
+        const segEl = h('span', { class: 'sc-cue-seg' + (syl.active === idx ? ' on' : '') }, part);
+        cueSegs.push(segEl);
+        segNodes.push(segEl);
+      });
+      if (syl.book && syl.book !== syl.label) segNodes.push(h('span', { class: 'sc-cue-book' }, syl.book));
+      vRow = h('div', { class: 'sc-cue-v', 'aria-live': 'polite' }, segNodes);
+    }
+    const vs = bk.v && bk.v.length > 1 ? h('div', { class: 'chips scroll sc-vs', role: 'group', 'aria-label': '부를 소리' },
+      bk.v.map((v, i) => h('button', { class: 'chip sm', 'aria-pressed': String(i === vi), onclick: () => { vi = i; drawInfo(); drawCue(); paint(); } }, `${v[0] ? `(${v[0]}) ` : ''}${v[1]}`, h('small', null, ` ${v[2]}`)))) : null;
+    cueBox.replaceChildren(...[
+      h('div', { class: 'sc-cue-top' }, h('span', { class: 'sc-cue-name' }, `${bk.no}번 ${bk.name}`), roleTag),
+      vRow,
+      vs,
+      bk.caution ? h('p', { class: 'sc-cue-caut' }, bk.caution) : null
+    ].filter(Boolean));
+  };
+
+  /* the book's detailed instructions, and its practice log */
   const infoBox = h('div', { class: 'sc-info' });
   const drawInfo = () => {
     const bk = bookOf(curPat);
@@ -2095,50 +2330,65 @@ function openScaleTrainer(o = {}) {
     infoBox.hidden = false;
     const B = S.settings.book, L = B.log[bk.no] || {}, isCur = B.cur === bk.no;
     const plan = bookPlan(todayStr()), keepMain = plan.keep && plan.main === bk.no, review = plan.reviews.includes(bk.no);
-    const vs = bk.v && bk.v.length > 1 ? h('div', { class: 'chips sc-vs', role: 'group', 'aria-label': '부를 소리' }, bk.v.map((v, i) => h('button', { class: 'chip sm', 'aria-pressed': String(i === vi), onclick: () => { vi = i; drawInfo(); paint(); } }, `${v[0] ? `(${v[0]}) ` : ''}${v[1]}`, h('small', null, ` ${v[2]}`)))) : null;
     const warm = bk.no < PR.BOOK_FIRST, st = stageOf(bk.no);
     const acts = warm || (plan.keep && (keepMain || isCur)) ? [] : isCur ? [
       h('button', { class: 'btn blue sm', 'data-fk': 'sc-bookdone', onclick: () => {
         const undo = bookDone(bk.no, todayStr()), nx = S.settings.book.cur;
-        toast(nx !== bk.no ? `좋아요! 다음 스케일은 ‘${SK.BOOK[nx - 1].name}’이에요` : '좋아요! 책의 스케일을 모두 마쳤어요', { action: '되돌리기', onAction: () => { undo(); drawInfo(); } });
-        drawInfo();
+        toast(nx !== bk.no ? `좋아요! 다음 스케일은 ‘${SK.BOOK[nx - 1].name}’이에요` : '좋아요! 책의 스케일을 모두 마쳤어요', { action: '되돌리기', onAction: () => { undo(); drawInfo(); drawCue(); } });
+        drawInfo(); drawCue();
       } }, icon('check', 16), bk.no < PR.BOOK_LAST ? '이제 잘 돼요 → 다음 연습으로' : '이제 잘 돼요'),
-      bk.no < 14 ? h('button', { class: 'btn soft sm', 'data-fk': 'sc-skip14', onclick: () => { S.settings.book.cur = 14; touchSettings(); softRender(); drawInfo(); toast('엣지 소리 단계부터 할게요. 고음이 끊기면 언제든 앞 연습으로 돌아와도 돼요'); } }, '고음이 이미 잘 이어져요 → 엣지 단계로') : null
-    ].filter(Boolean) : [h('button', { class: 'btn soft sm', 'data-fk': 'sc-bookcur', onclick: () => { S.settings.book.cur = bk.no; touchSettings(); softRender(); drawInfo(); toast(`오늘의 스케일을 ‘${bk.name}’(으)로 바꿨어요`); } }, '오늘의 스케일로 하기')];
+      bk.no < 14 ? h('button', { class: 'btn soft sm', 'data-fk': 'sc-skip14', onclick: () => { S.settings.book.cur = 14; touchSettings(); softRender(); drawInfo(); drawCue(); toast('엣지 소리 단계부터 할게요. 고음이 끊기면 언제든 앞 연습으로 돌아와도 돼요'); } }, '고음이 이미 잘 이어져요 → 엣지 단계로') : null
+    ].filter(Boolean) : [h('button', { class: 'btn soft sm', 'data-fk': 'sc-bookcur', onclick: () => { S.settings.book.cur = bk.no; touchSettings(); softRender(); drawInfo(); drawCue(); toast(`오늘의 스케일을 ‘${bk.name}’(으)로 바꿨어요`); } }, '오늘의 스케일로 하기')];
+    const vInfo = SK.voiceOf ? SK.voiceOf(T.voice) : { name: '테너' };
+    const bs = bookStart(bk.id);
     infoBox.replaceChildren(...[
       h('div', { class: 'sc-info-h' }, h('b', null, bk.name), h('span', { class: 'hint' }, ` · ${bk.sound} · 책 ${bk.no}번`),
         warm ? h('span', { class: 'pill' }, '매일 몸풀기') : keepMain ? h('span', { class: 'pill blue' }, '오늘의 유지 연습') : isCur && !plan.keep ? h('span', { class: 'pill blue' }, '오늘의 스케일') : review ? h('span', { class: 'pill' }, '오늘의 복습') : null),
       st ? h('p', { class: 'hint sc-stage' }, `단계: ${st.name}`) : null,
       h('p', { class: 'sc-how' }, bk.how),
       bk.good && bk.good.length ? h('div', { class: 'sc-good' }, h('b', null, '이런 데 좋아요'), h('ul', null, bk.good.map(t => h('li', null, t)))) : null,
-      vs,
       h('details', { class: 'sc-more' }, h('summary', null, '방법 더 보기'),
-        h('ul', null, bk.text.map(t => h('li', null, t)), h('li', null, `${SK.START[bk.start]} — 책에서 정한 시작 음: ${noteName(bk.t)} (${noteSci(bk.t)})`), bk.no <= 4 ? h('li', null, '공기를 너무 쓰거나 높은 음을 미리 걱정하면 입술·혀가 멈춰요. 그럴 땐 높은 음에 다가갈 때 몸을 앞으로 숙였다가 끝나면 일어서요.') : null)),
+        h('ul', null, bk.text.map(t => h('li', null, t)), h('li', null, `${SK.START[bk.start]} — ${vInfo.name} 책 시작 음: ${noteName(bs)} (${noteSci(bs)})`), bk.no <= 4 ? h('li', null, '공기를 너무 쓰거나 높은 음을 미리 걱정하면 입술·혀가 멈춰요. 그럴 땐 높은 음에 다가갈 때 몸을 앞으로 숙였다가 끝나면 일어서요.') : null)),
       h('details', { class: 'sc-more' }, h('summary', null, '용어 풀이 (가슴소리·머리소리·엣지…)'), WordList()),
       warm ? null : h('div', { class: 'sc-log' }, h('span', { class: 'hint' }, `시작 ${L.s ? fmtMD(L.s) : '—'} · 잘 된 날 ${L.a ? fmtMD(L.a) : '—'}`), acts)].filter(Boolean));
   };
-  /* the exercise as 계이름; the note being heard lights up */
+  /* the exercise as 계이름 with pitch-contour height & rhythm articulation; the note being heard lights up */
   const stepsBox = h('div', { class: 'sc-steps' });
   const drawSteps = () => {
-    const p = pat(), custom = T.custom.some(c => c.id === p.id);
+    const p = pat(), bk = bookOf(p.id), custom = T.custom.some(c => c.id === p.id);
+    const lo = Math.min(...p.steps), hi = Math.max(...p.steps), rng = Math.max(1, hi - lo);
     stepsBox.replaceChildren(...[
       h('span', { class: 'sc-turn', 'aria-live': 'polite' }),
-      h('span', { class: 'sc-seq', role: 'group', 'aria-label': '실제로 연주하는 음' }, p.steps.map(s => h('span', null, SK.SOLFA[mod12(root + s)]))),
+      h('span', { class: 'sc-seq', role: 'group', 'aria-label': '실제로 연주하는 음' }, p.steps.map((s, i) => {
+        const cls = [
+          bk && bk.st && bk.st.includes(i) ? 'st' : '',
+          bk && bk.tie && bk.tie.includes(i) ? 'tie' : '',
+          bk && bk.d && i < p.steps.length - 1 && bk.d[i] >= 3 ? 'hold' : ''
+        ].filter(Boolean).join(' ');
+        const normP = ((s - lo) / rng).toFixed(2);
+        return h('span', { class: cls || null, style: `--p:${normP}` }, SK.SOLFA[mod12(displayedRoot() + s)]);
+      })),
       custom ? h('button', { class: 'link', 'data-fk': 'sc-edit', onclick: () => { stop(); openScaleBuilder(T.custom.find(c => c.id === p.id), afterBuild); } }, '편집') : null].filter(Boolean));
   };
   const paintSteps = () => {
+    const seqEl = $('.sc-seq', stepsBox);
+    let curEl = null;
     $$('.sc-seq > span', stepsBox).forEach((sp, i) => {
       const m = displayedRoot() + pat().steps[i];
       sp.textContent = SK.SOLFA[mod12(m)];
       sp.title = `${noteName(m)} (${noteSci(m)})`;
       sp.classList.toggle('cur', i === step); sp.classList.toggle('sing', i === step && pass === 'sing');
-      if (i === step) sp.setAttribute('aria-current', 'true'); else sp.removeAttribute('aria-current');
+      if (i === step) { sp.setAttribute('aria-current', 'true'); curEl = sp; } else sp.removeAttribute('aria-current');
     });
+    if (curEl && seqEl && seqEl.scrollWidth > seqEl.clientWidth + 4) {
+      const left = curEl.offsetLeft - seqEl.clientWidth / 2 + curEl.offsetWidth / 2;
+      seqEl.scrollTo({ left: Math.max(0, left), behavior: smooth() });
+    }
     const turn = $('.sc-turn', stepsBox), txt = pass === 'sing' ? '따라 불러요' : '';
     if (turn && turn.textContent !== txt) turn.textContent = txt;
   };
   const nowBox = h('div', { class: 'sc-now' });
-  /* keyboard: 0옥 도 … 3옥 도 to press, plus dimmed keys where the chosen exercise goes past them.
+  /* keyboard: 0옥 도 … 3옥 솔 to press, plus dimmed keys where the chosen exercise goes past them.
      The keys are sized so a whole round fits on screen: the view stays still while a round plays and only
      glides a little (a semitone) between rounds, instead of jumping after the melody note by note. */
   let W = 44, B = 28;
@@ -2148,7 +2398,7 @@ function openScaleTrainer(o = {}) {
   let kbRange = '', zone = null;
   /* a key's left edge in the scroll box's coordinates (the box has side padding) */
   const keyX = k => k.getBoundingClientRect().left - kbWrap.getBoundingClientRect().left + kbWrap.scrollLeft;
-  const centerRoot = () => { const k = keys.get(root); if (k) kbWrap.scrollLeft = Math.max(0, keyX(k) - kbWrap.clientWidth / 2 + W / 2); };
+  const centerRoot = () => { const k = keys.get(displayedRoot()); if (k) kbWrap.scrollLeft = Math.max(0, keyX(k) - kbWrap.clientWidth / 2 + W / 2); };
   /* the most white keys any transposition of the exercise covers, plus half a key on each side */
   const whitesFor = st => {
     const lo = Math.min(0, ...st), hi = Math.max(0, ...st);
@@ -2185,7 +2435,9 @@ function openScaleTrainer(o = {}) {
     for (let m = lo; m <= hi; m++) {
       const pc = m % 12, black = BLACK_PC.includes(pc), ext = m < SCALE_LO || m > SCALE_HI;
       const cls = (black ? 'kbk' : 'kw') + (ext ? ' ext' : '') + (m === bestM ? ' best' : '');
-      const inner = [black ? null : h('span', { class: 'kn' }, SK.SOLFA[pc]), !black && pc === 0 ? h('small', null, `${Math.floor(m / 12) - 3}옥`) : null];
+      const inner = black
+        ? [h('span', { class: 'kbn', 'aria-hidden': 'true' }, SK.SOLFA[pc])]
+        : [h('span', { class: 'kn' }, SK.SOLFA[pc]), pc === 0 ? h('small', null, `${Math.floor(m / 12) - 3}옥`) : null];
       const k = ext ? h('span', { class: cls, 'aria-hidden': 'true' }, inner)
         : h('button', { type: 'button', class: cls, 'aria-label': `${noteName(m)}부터 스케일${m === bestM ? ', 내 최고음' : ''}`, onclick: () => start(m) }, inner);
       k.style.left = (black ? whites * W - B / 2 : whites * W) + 'px';
@@ -2197,8 +2449,8 @@ function openScaleTrainer(o = {}) {
     requestAnimationFrame(centerRoot);
   };
   const paintKeys = () => {
-    const cur = step >= 0 ? root + pat().steps[step] : null, s = sung != null ? Math.round(sung) : null, top = T.auto ? ceil() : null;
-    const zl = playing && zone ? zone[0] : null, zh = playing && zone ? zone[1] : null;
+    const cur = step >= 0 ? root + pat().steps[step] : null, s = sung != null ? Math.round(sung) : null, top = T.auto && !downEx() ? ceil() : null;
+    const zl = (playing || paused) && zone ? zone[0] : null, zh = (playing || paused) && zone ? zone[1] : null;
     keys.forEach((k, m) => { k.classList.toggle('root', m === displayedRoot()); k.classList.toggle('on', m === cur); k.classList.toggle('sing', m === s); k.classList.toggle('top', m === top); k.classList.toggle('zone', zl != null && m >= zl && m <= zh); });
     /* only on a screen too narrow for the whole round: glide (never jump) to the note being played */
     const active = keys.get(cur);
@@ -2207,7 +2459,12 @@ function openScaleTrainer(o = {}) {
       if (left < vl + 4 || right > vl + vw - 4) kbWrap.scrollTo({ left: Math.max(0, left - vw * 0.3), behavior: smooth() });
     }
   };
-  const again = h('button', { class: 'btn ink sc-play', onclick: () => (playing ? stop() : start(base)) });
+  /* Ergonomic transport controls: quick ±semitone when idle, replay-key + pause/resume + stop while running */
+  const again = h('button', { class: 'btn ink sc-play', onclick: () => (playing || paused ? stop() : start(base)) });
+  const pauseBtn = h('button', { class: 'btn soft sc-pause', 'data-fk': 'sc-pause', hidden: true, onclick: () => (paused ? resumeRun() : pauseRun()) });
+  const auxLeft = h('button', { class: 'btn soft sc-aux', 'data-fk': 'sc-nudge-dn', onclick: () => (playing || paused ? replayCurrent() : moveStart(base - 1)) });
+  const auxRight = h('button', { class: 'btn soft sc-aux', 'data-fk': 'sc-nudge-up', onclick: () => moveStart(base + 1) });
+  const ctrlRow = h('div', { class: 'sc-ctrl' }, auxLeft, again, pauseBtn, auxRight);
   /* 꼭대기 음 */
   const topName = h('b', { class: 'sc-top-n', 'aria-live': 'polite' });
   const setTop = m => { T.top = Math.max(SCALE_LO + 2, Math.min(SCALE_TOP, m)); touchSettings(); reviseRun('top'); drawKeys(); paint(); if (!playing) showRange(T.top - 4, T.top); };
@@ -2217,11 +2474,22 @@ function openScaleTrainer(o = {}) {
   const topRow = h('div', { class: 'sc-top' }, h('span', { class: 'lbl' }, '가장 높은 음'), topDn, topName, topUp, topHint);
   /* 시작 음 without playing: go lower (or higher) than the book's start whenever you like */
   const startName = h('b', { class: 'sc-top-n', 'aria-live': 'polite' });
-  const moveStart = m => { setStart(Math.max(SCALE_LO, Math.min(SCALE_HI, m)), playing); reviseRun('start'); drawInfo(); paint(); if (!playing) showRange(base, base + span()); };
+  const moveStart = m => { setStart(Math.max(SCALE_LO, Math.min(SCALE_HI, m)), playing || paused); reviseRun('start'); drawInfo(); paint(); if (!playing && !paused) showRange(base, base + span()); };
   const startDn = h('button', { class: 'btn soft sm sq', 'aria-label': '시작 음 반음 내리기', onclick: () => moveStart(base - 1) }, icon('dn', 18));
   const startUp = h('button', { class: 'btn soft sm sq', 'aria-label': '시작 음 반음 올리기', onclick: () => moveStart(base + 1) }, icon('up', 18));
   const startHint = h('span', { class: 'hint' });
   const startRow = h('div', { class: 'sc-top' }, h('span', { class: 'lbl' }, '시작 음'), startDn, startName, startUp, startHint);
+  /* Voice part selector (exact PDF starting pitches for Soprano / Alto / Tenor / Bass) */
+  const voiceHint = h('p', { class: 'hint' });
+  const voiceSeg = h('div', { class: 'seg sc-voice', role: 'group', 'aria-label': '내 음역 (책 시작 음)' },
+    (SK.VOICES || []).map(v => segBtn(v.name.replace('·바리톤', ''), T.voice === v.k, ev => {
+      T.voice = v.k; touchSettings();
+      $$('button', voiceSeg).forEach(b => b.setAttribute('aria-pressed', String(b === ev.currentTarget)));
+      if (bookOf(curPat) && T.starts[curPat] == null) { base = startFor(curPat); if (!playing && !paused) root = base; reviseRun('start'); }
+      drawInfo(); drawKeys(); paint();
+      if (!playing && !paused) requestAnimationFrame(centerRoot);
+    }, `voice-${v.k}`)));
+  const voiceField = SK.VOICES ? h('div', { class: 'field', style: 'margin:14px 0 4px' }, h('span', { class: 'lbl' }, '내 음역 (책 시작 음 기준)'), voiceSeg, voiceHint) : null;
   const extra = h('div', { class: 'sc-extra' });
   const tempo = h('div', { class: 'seg sc-tempo', role: 'group', 'aria-label': '빠르기' },
     TEMPOS.map(([l, v]) => segBtn(l, T.bpm === v, ev => { T.bpm = v; touchSettings(); $$('button', tempo).forEach(b => b.setAttribute('aria-pressed', String(b === ev.currentTarget))); }, `tempo-${v}`)));
@@ -2275,24 +2543,49 @@ function openScaleTrainer(o = {}) {
     const say = v ? h('span', { class: 'sc-say' }, ` · ${v[1]}${v[2] && v[2] !== v[1] ? ` (${v[2]})` : ''}`) : null;
     if (run) {
       const n = run.seq.length, i = Math.min(run.i, n - 1);
+      const isDn = T.direction === 'down' || downEx() || run.seq[i + 1] < root;
       const dir = T.direction === 'down' || downEx() ? '▼ 하행' : run.seq[i + 1] > root ? '▲ 상행' : run.seq[i + 1] < root ? '▼ 하행' : '마지막';
-      nowBox.replaceChildren(...[h('b', null, noteName(root)), h('span', null, '에서'), say, h('span', { class: 'hint' }, ` · ${dir ? `${dir} ` : ''}${i + 1}/${n}번째`)].filter(Boolean));
+      const nxt = i + 1 < n ? run.seq[i + 1] : null;
+      const pct = Math.round(((i + 1) / Math.max(1, n)) * 100);
+      nowBox.replaceChildren(
+        h('div', { class: 'sc-now-main' },
+          h('b', null, noteName(root)), h('span', null, '에서'), say,
+          h('span', { class: 'sc-dir' + (isDn ? ' dn' : '') }, `${dir} ${i + 1}/${n}`),
+          paused ? h('span', { class: 'pill' }, '일시정지') : nxt != null ? h('span', { class: 'sc-now-next' }, `다음 ${noteName(nxt)}`) : null),
+        h('div', { class: 'sc-prog', 'aria-hidden': 'true' }, h('i', { style: `width:${pct}%` })));
     } else {
       const seq = T.auto ? autoSeq(base) : [base], topRoot = Math.max(...seq);
-      nowBox.replaceChildren(...[h('b', null, noteName(seq[0])), h('span', null, ` (${noteSci(seq[0])})에서 시작`), say,
-        h('span', { class: 'hint' }, T.auto && seq.length > 1 ? downEx() ? ` · 책처럼 반음씩 내려가요 (${seq.length}번)` : T.direction === 'down' ? ` · ${noteName(topRoot)}부터 반음씩 내려와요 (${seq.length}번)` : ` · 반음씩 ${topRoot - base}번 올라갔다 내려와요 (${seq.length}번)` : ` · 가장 높은 음 ${noteName(base + span())}`)].filter(Boolean));
+      nowBox.replaceChildren(h('div', { class: 'sc-now-main' },
+        h('b', null, noteName(seq[0])), h('span', null, ` (${noteSci(seq[0])})에서 시작`), say,
+        h('span', { class: 'hint' }, T.auto && seq.length > 1 ? downEx() ? ` · 책처럼 반음씩 내려가요 (${seq.length}번)` : T.direction === 'down' ? ` · ${noteName(topRoot)}부터 반음씩 내려와요 (${seq.length}번)` : ` · 반음씩 ${topRoot - base}번 올라갔다 내려와요 (${seq.length}번)` : ` · 가장 높은 음 ${noteName(base + span())}`)));
     }
     const bs = bookStart(curPat);
     startName.textContent = `${noteName(base)} (${noteSci(base)})`;
     startDn.disabled = base <= SCALE_LO; startUp.disabled = base >= SCALE_HI;
-    startHint.replaceChildren(...(bs == null ? [] : base === bs ? ['책에서 정한 시작 음이에요'] : [`책: ${noteName(bs)} `, h('button', { class: 'link', onclick: () => moveStart(bs) }, '책대로')]));
+    startHint.replaceChildren(...(bs == null ? [] : base === bs ? [`${SK.voiceOf ? SK.voiceOf(T.voice).name : '책'} 기준 시작 음이에요`] : [`책 기준: ${noteName(bs)} `, h('button', { class: 'link', onclick: () => moveStart(bs) }, '책대로')]));
     const c = ceil();
     topRow.hidden = !T.auto || downEx();
     dirField.hidden = downEx();
     topName.textContent = `${noteName(c)} (${noteSci(c)})`;
     topDn.disabled = c <= SCALE_LO + 2; topUp.disabled = c >= SCALE_TOP;
     topHint.textContent = base + span() > c ? '이 범위에서는 한 번만 연주해요. 설정값은 그대로 둬요.' : playing ? '새 설정은 다음 묶음부터 이어져요' : '시작음과 따로 저장돼요';
-    again.replaceChildren(...(playing ? [icon('stop', 18), '멈추기'] : [icon('play', 18), T.auto ? '시작' : lastTop != null ? '다시' : '듣기']));
+    if (SK.voiceOf) {
+      const vi2 = SK.voiceOf(T.voice);
+      const vh = [`${vi2.sub} · 책 시작 음이 ${vi2.name}에 맞춰져요`];
+      if (!downEx() && T.auto && c !== vi2.defaultTop) vh.push(' · ', h('button', { class: 'link', 'data-fk': 'sc-voice-top', onclick: () => setTop(vi2.defaultTop) }, `권장 최고음 ${noteName(vi2.defaultTop)} 맞추기`));
+      voiceHint.replaceChildren(...vh);
+    }
+    const activeRun = playing || paused;
+    again.replaceChildren(...(activeRun ? [icon('stop', 18), '멈추기'] : [icon('play', 18), T.auto ? '시작' : lastTop != null ? '다시' : '듣기']));
+    pauseBtn.hidden = !activeRun || !run;
+    if (!pauseBtn.hidden) pauseBtn.replaceChildren(...(paused ? [icon('play', 16), '이어서'] : [icon('pause', 16), '잠깐']));
+    auxLeft.replaceChildren(...(activeRun ? [icon('repeat', 15), '이 키 다시'] : [icon('dn', 15), '반음']));
+    auxLeft.setAttribute('aria-label', activeRun ? '지금 키 다시 듣기' : '시작 음 반음 내리기');
+    auxLeft.disabled = !activeRun && base <= SCALE_LO;
+    auxRight.hidden = activeRun;
+    auxRight.replaceChildren(icon('up', 15), '반음');
+    auxRight.setAttribute('aria-label', '시작 음 반음 올리기');
+    auxRight.disabled = base >= SCALE_HI;
     /* buttons that change what they do keep the focus */
     const a = document.activeElement, fk = a && extra.contains(a) ? a.dataset.fk : null;
     const e = S.days[date];
@@ -2306,36 +2599,36 @@ function openScaleTrainer(o = {}) {
         toast(`${fmtMD(date)} 최고음: ${noteName(v2)}`, { action: '되돌리기', onAction: () => { const d2 = ensureDay(date); d2.high = prev; touch(date); softRender(); paint(); } });
       } }, icon('flag', 16), `최고음으로 적기: ${noteName(lastTop)}`) : null].filter(Boolean));
     if (fk) { const el = $(`[data-fk="${fk}"]`, extra); (el && !el.disabled ? el : again).focus({ preventScroll: true }); }
-    paintSteps(); paintKeys(); drawTune();
+    paintCue(); paintSteps(); paintKeys(); drawTune();
   };
   const choose = id => {
     if (curPat === id) return;
     curPat = id; vi = 0; base = root = startFor(id);
     if (T.pat !== id) { T.pat = id; touchSettings(); } /* only a pick you made is kept for next time */
+    if (!chipEls.has(id)) curCat = catOf(id);
     stop();
-    chipEls.forEach((b, k) => b.setAttribute('aria-pressed', String(k === id)));
-    drawInfo(); drawSteps(); drawKeys(); paint();
-    requestAnimationFrame(centerRoot);
+    drawChips();
+    drawInfo(); drawCue(); drawSteps(); drawKeys(); paint();
+    requestAnimationFrame(() => { centerRoot(); showChip(); });
   };
   /* a routine item's next check may be another exercise (립롤 1번 → 3번) */
   const nextPat = () => {
     const nx = o.drillId ? drillPat(date, o.drillId) : null;
-    if (nx && nx !== curPat) { curPat = nx; base = root = startFor(nx); chipEls.forEach((b, k) => b.setAttribute('aria-pressed', String(k === nx))); drawSteps(); drawKeys(); showChip(); }
+    if (nx && nx !== curPat) { curPat = nx; base = root = startFor(nx); if (!chipEls.has(nx)) curCat = catOf(nx); drawChips(); drawSteps(); drawKeys(); showChip(); }
     if (o.drillId) vi = vowelAt(bookOf(curPat));
-    drawInfo();
+    drawInfo(); drawCue();
   };
-  const afterBuild = () => { curPat = T.pat; drawChips(); drawInfo(); drawSteps(); drawKeys(); paint(); };
-  /* one round from r: the exercise once, with 도 = r */
+  const afterBuild = () => { curPat = T.pat; curCat = 'free'; drawChips(); drawInfo(); drawCue(); drawSteps(); drawKeys(); paint(); };
   /* a split-screen / rotated window changes the width: resize the keys to keep a round on screen */
   const kbWatch = window.ResizeObserver ? new ResizeObserver(() => {
     const before = kbRange;
     drawKeys();
     if (kbRange === before) return;
     paintKeys();
-    if (playing && zone) requestAnimationFrame(() => showRange(zone[0], zone[1]));
+    if ((playing || paused) && zone) requestAnimationFrame(() => showRange(zone[0], zone[1]));
   }) : null;
   if (kbWatch) kbWatch.observe(kbWrap);
-  async function playRound(r, onDone) {
+  async function playRound(r, nextRoot, onDone) {
     const p = pat(), bk = bookOf(p.id);
     root = r;
     step = -1; pass = '';
@@ -2344,51 +2637,82 @@ function openScaleTrainer(o = {}) {
     paint();
     showRange(zone[0], zone[1]);
     const ok = await Synth.play(root, p.steps, {
-      bpm: T.bpm, chord: T.chord, echo: T.echo, d: bk && bk.d, tie: bk && bk.tie, st: bk && bk.st, glide: bk && bk.glide,
-      onStep: (i, ps) => { step = i; pass = ps; stepAt[i] = performance.now(); paintSteps(); paintKeys(); drawTune(); },
+      bpm: T.bpm, chord: T.chord, echo: T.echo, d: bk && bk.d, tie: bk && bk.tie, st: bk && bk.st, glide: bk && bk.glide, nextRoot,
+      onStep: (i, ps) => { step = i; pass = ps; stepAt[i] = performance.now(); paintCue(); paintSteps(); paintKeys(); drawTune(); },
       onEnd: fin => onDone(fin)
     });
-    if (!ok && playing && root === r && !Sound.get()) { playing = false; run = null; root = base; paint(); toast('이 폰에서는 소리를 낼 수 없어요'); }
+    if (!ok && playing && root === r && !Sound.get()) { playing = false; paused = false; run = null; root = base; paint(); toast('이 폰에서는 소리를 낼 수 없어요'); }
+  }
+  function driveRun(my, fallbackRoot) {
+    const r = my ? my.seq[my.i] : fallbackRoot;
+    const nextR = my && my.i + 1 < my.seq.length ? my.seq[my.i + 1] : null;
+    playRound(r, nextR, fin => {
+      if (!fin) {
+        if (run === my && playing && !paused) { playing = false; run = null; step = -1; pass = ''; root = base; paint(); }
+        return;
+      }
+      if (run !== my || paused) return;
+      /* 시작한 날: the first day a whole round of a book exercise was sung (not just tried) */
+      const bk = bookOf(curPat), L = bk && S.settings.book.log[bk.no];
+      if (bk && date === todayStr() && !(L && L.s)) { S.settings.book.log[bk.no] = Object.assign(L || {}, { s: date }); touchSettings(); drawInfo(); }
+      if (my && my.i + 1 < my.seq.length) {
+        /* a short breath between rounds (the chord, when on, leads into the next one) */
+        clearTimeout(pauseTimer);
+        pauseTimer = setTimeout(() => {
+          if (run !== my || !playing || paused) return;
+          if (my.i + 1 < my.seq.length) { my.i++; driveRun(my, fallbackRoot); }
+          else { playing = false; paused = false; run = null; step = -1; pass = ''; root = base; paint(); }
+        }, T.chord ? 350 : Math.round(60000 / T.bpm));
+        return;
+      }
+      playing = false; paused = false; step = -1; pass = ''; run = null; root = base;
+      /* a whole round up and back down is one check of the routine item */
+      let checked = false;
+      if (my && my.forDrill) {
+        const dl = drillList(date).find(d => d.id === o.drillId);
+        if (dl && dl.done < dl.target) { bump(date, dl.id, 1); checked = true; nextPat(); }
+      }
+      /* 골고루 (a check of ④ already noted it); from a routine item the next round takes the next sound */
+      if (my && !checked && bk && date === todayStr()) { bookRound(bk.no, date); if (o.drillId) vi = vowelAt(bk); drawInfo(); drawCue(); }
+      paint();
+    });
   }
   async function start(m) {
     if (m < SCALE_LO || m > SCALE_HI) return;
     resumeQuiet();
     setStart(m);
     Player.stopAll();
+    clearTimeout(pauseTimer);
     Synth.stop();
-    playing = true; lastTop = null;
-    const my = run = T.auto ? { seq: autoSeq(m), i: 0 } : null;
+    playing = true; paused = false; lastTop = null;
     const forDrill = !!(o.drillId && PR.BY_ID[o.drillId] && drillPat(date, o.drillId) === curPat);
-    const next = () => playRound(my ? my.seq[my.i] : m, fin => {
-      if (!fin) {
-        if (run === my && playing) { playing = false; run = null; step = -1; pass = ''; root = base; paint(); }
-        return;
-      }
-      if (run !== my) return;
-      /* 시작한 날: the first day a whole round of a book exercise was sung (not just tried) */
-      const bk = bookOf(curPat), L = bk && S.settings.book.log[bk.no];
-      if (bk && date === todayStr() && !(L && L.s)) { S.settings.book.log[bk.no] = Object.assign(L || {}, { s: date }); touchSettings(); drawInfo(); }
-      if (my && my.i + 1 < my.seq.length) {
-        /* a short breath between rounds (the chord, when on, leads into the next one) */
-        setTimeout(() => {
-          if (run !== my || !playing) return;
-          if (my.i + 1 < my.seq.length) { my.i++; next(); }
-          else { playing = false; run = null; step = -1; pass = ''; root = base; paint(); }
-        }, T.chord ? 350 : Math.round(60000 / T.bpm));
-        return;
-      }
-      playing = false; step = -1; pass = ''; run = null; root = base;
-      /* a whole round up and back down is one check of the routine item */
-      let checked = false;
-      if (my && forDrill) {
-        const dl = drillList(date).find(d => d.id === o.drillId);
-        if (dl && dl.done < dl.target) { bump(date, dl.id, 1); checked = true; nextPat(); }
-      }
-      /* 골고루 (a check of ④ already noted it); from a routine item the next round takes the next sound */
-      if (my && !checked && bk && date === todayStr()) { bookRound(bk.no, date); if (o.drillId) vi = vowelAt(bk); drawInfo(); }
-      paint();
-    });
-    next();
+    const my = run = T.auto ? { seq: autoSeq(m), i: 0, forDrill } : null;
+    driveRun(my, m);
+  }
+  function pauseRun() {
+    if (!playing || !run) return;
+    paused = true; playing = false;
+    clearTimeout(pauseTimer);
+    Synth.stop();
+    step = -1; pass = '';
+    paint();
+  }
+  function resumeRun() {
+    if (!paused || !run) return;
+    resumeQuiet();
+    Player.stopAll();
+    paused = false; playing = true;
+    driveRun(run, root);
+  }
+  function replayCurrent() {
+    if (!playing && !paused) return;
+    const savedRun = run, savedRoot = root;
+    resumeQuiet();
+    clearTimeout(pauseTimer);
+    paused = true; /* prevent Player.stopAll() -> Synth.stop()'s onAbort from nulling run or flashing idle UI */
+    Player.stopAll();
+    run = savedRun; paused = false; playing = true;
+    driveRun(run, savedRoot);
   }
   /* a key or ▲▼ sets this exercise's 시작 음 (the book's own start isn't stored, so it can still change) */
   function setStart(m, keepPlaying = false) {
@@ -2398,32 +2722,34 @@ function openScaleTrainer(o = {}) {
     if (bookStart(curPat) == null) T.root = m;
     touchSettings();
   }
-  function stop() { run = null; Synth.stop(); playing = false; step = -1; pass = ''; root = base; paint(); }
+  function stop() { clearTimeout(pauseTimer); run = null; paused = false; Synth.stop(); playing = false; step = -1; pass = ''; root = base; paint(); }
   const onVis = () => { if (document.visibilityState === 'hidden') { stop(); if (Tuner.on()) { Tuner.stop(); setSwitch(false); sung = null; drawTune(); } } };
   document.addEventListener('visibilitychange', onVis);
   Synth.prepare();
-  drawChips(); drawInfo(); drawSteps(); drawKeys(); paint();
+  drawChips(); drawInfo(); drawCue(); drawSteps(); drawKeys(); paint();
   openSheet({
     title: '스케일 연습',
     body: h('div', { class: 'scale' },
-      chipBox, stepsBox, nowBox, kbWrap, tuneBox,
-      h('div', { class: 'sc-ctrl' }, again),
+      chipBox, cueBox, stepsBox, nowBox, kbWrap, tuneBox,
+      ctrlRow,
       startRow,
       topRow,
+      voiceField,
       dirField,
       extra,
       ToggleRow('한 번 끝날 때마다 반음씩 높이기', T.auto, v => { stop(); T.auto = v; touchSettings(); paint(); }, '위에서 고른 방향으로 한 묶음씩 이어서 연주해요. 시작 음과 가장 높은 음은 따로 기억하고, 재생 중 바꾸면 다음 묶음부터 반영돼요.', 'repeat'),
       h('div', { class: 'field', style: 'margin:16px 0 4px' }, h('span', { class: 'lbl' }, '빠르기'), tempo),
-      ToggleRow('시작 전 화음 들려주기', T.chord, v => { T.chord = v; touchSettings(); }, '스케일 전에 첫 음의 화음을 들려줘요', 'music'),
-      ToggleRow('따라 부르기 박자', T.echo, v => { T.echo = v; touchSettings(); }, '피아노가 끝나면 같은 박자를 한 번 더 짚어 줘요. 들은 다음 따라 부르는 연습이에요.', 'repeat'),
+      ToggleRow('시작 전 화음 들려주기', T.chord, v => { T.chord = v; touchSettings(); }, '스케일 전에 첫 음의 화음을 부드럽게 굴려 들려줘요', 'music'),
+      ToggleRow('피아노 연습실 울림', T.reverb, v => { T.reverb = v; Synth.setReverb(v); touchSettings(); }, '가까운 연습실 공간감과 따뜻한 음색을 더해요 (끄면 원음 그대로)', 'sound'),
+      ToggleRow('따라 부르기 박자', T.echo, v => { T.echo = v; touchSettings(); }, '피아노가 끝나면 나무 메트로놈 박자로 한 번 더 짚어 줘요.', 'repeat'),
       tuneRow,
       h('details', { class: 'sc-instructions' }, h('summary', null, '연습 방법과 기록 보기'), infoBox),
-      h('p', { class: 'hint', style: 'margin-top:8px' }, '책 스케일은 책에서 정한 시작 음에서 열려요. 건반을 누르거나 시작 음 ▼로 더 낮게(0옥 도까지) 시작할 수 있고, 연습마다 기억해요. 책: 피아노 끝까지 올라갈 필요 없어요. 힘이 들어가거나 연결이 끊기면 바로 멈추세요.', bestM != null ? ' 빨간 점은 지금까지 낸 최고음이에요.' : '')),
-    onClose: () => { closed = true; clearTimeout(autoT); run = null; Synth.stop(); Tuner.stop(); if (kbWatch) kbWatch.disconnect(); document.removeEventListener('visibilitychange', onVis); if (o.onClose) o.onClose(); }
+      h('p', { class: 'hint', style: 'margin-top:8px' }, '책 스케일은 고른 음역(소프라노·알토·테너·베이스)의 책 시작 음에서 열려요. 건반이나 시작 음 ▼로 더 낮게(0옥 도까지) 바꿀 수 있고 연습마다 기억해요. 힘이 들어가거나 연결이 끊기면 바로 멈추세요.', bestM != null ? ' 빨간 점은 지금까지 낸 최고음, 건반 위 빨간 줄은 꼭대기 음이에요.' : ' 건반 위 빨간 줄은 꼭대기 음이에요.')),
+    onClose: () => { closed = true; clearTimeout(autoT); clearTimeout(pauseTimer); run = null; paused = false; Synth.stop(); Tuner.stop(); if (kbWatch) kbWatch.disconnect(); document.removeEventListener('visibilitychange', onVis); if (o.onClose) o.onClose(); }
   });
   requestAnimationFrame(() => { centerRoot(); showChip(); });
   /* 따라 하기 opens the keys already playing */
-  const autoT = o.autostart ? setTimeout(() => { if (!playing && !closed) start(base); }, 450) : 0;
+  const autoT = o.autostart ? setTimeout(() => { if (!playing && !paused && !closed) start(base); }, 450) : 0;
 }
 /* your own exercise, built from the notes as sung from 도 */
 function openScaleBuilder(existing, onDone) {
@@ -2881,12 +3207,23 @@ function DrillSec(date) {
   const e = S.days[date];
   const hints = [];
   const mins = rOn ? routineMin(date) : RT_MIN;
-  if (rOn && isToday) hints.push(LevelSeg(date));
+  let hasStopTip = false;
+  if (rOn && isToday) {
+    const ctip = ConditionTip(date);
+    if (ctip) { hints.push(ctip); hasStopTip = ctip.classList.contains('stop'); }
+    hints.push(LevelSeg(date));
+    if (rest == null) {
+      const wb = WeaknessBar(date);
+      if (wb) hints.push(wb);
+    }
+    const ax = AxisBalanceBar(date);
+    if (ax) hints.push(ax);
+  }
   if (rOn) {
     if (rest != null) hints.push(h('p', { class: 'drill-hint warn' }, isToday ? `오늘은 ①~③단계만 해요 (어제 끝난 후 목 상태 ${rest}점)` : `이 날은 ①~③단계만 한 날 (전날 끝난 후 목 상태 ${rest}점)`));
     else hints.push(h('p', { class: 'drill-hint' }, `노래 전 루틴 약 ${mins}분 · `, h('button', { class: 'link', 'data-fk': 'drills-guide', onclick: openGuide }, '전체 보기')));
   }
-  if (e && e.stop) hints.push(h('p', { class: 'drill-hint warn' }, '목이 긁히거나 따끔해서 끝낸 날이에요'));
+  if (e && e.stop && !hasStopTip) hints.push(h('p', { class: 'drill-hint warn' }, '목이 긁히거나 따끔해서 끝낸 날이에요'));
   let body;
   if (!list.length) body = h('p', { class: 'empty' }, '연습 항목이 없어요. 편집을 눌러 히싱, 스케일 같은 항목을 추가해 보세요.');
   else if (!rOn) body = list.map(d => DrillRow(date, d)); /* settings order: a row never moves under the finger when it completes */
@@ -2960,14 +3297,14 @@ function DrillRow(date, d) {
         bk ? h('span', { class: 'ph' }, `오늘: ${bookLine(date, d.target)}`) : null,
         bk ? h('span', null, bk.name) : null,
         bk && !plan.keep && stageOf(bk.no) ? h('span', null, stageOf(bk.no).name) : null,
-        plan && plan.keep ? h('span', null, '책을 다 마쳐서 17~26번을 골고루 돌아가며 해요') : null,
+        plan && plan.keep ? h('span', null, '책을 다 마쳐서 17~26번을 4가지 발성 영역별로 골고루 돌아가며 해요') : null,
         nudge ? h('span', { class: 'nudge' }, `5~11번을 ${stageDays()}일 했어요. 고음이 이미 이어지면 `, h('button', { class: 'link', 'data-fk': 'dr-skip14', onclick: skipTo14 }, '엣지 단계로'), ' 넘어가도 돼요') : null,
         goalTxt ? h('span', { class: 'goal' }, goalTxt) : null,
         todayBest != null ? h('span', null, `오늘 최고 ${fmtSec(todayBest)}`) : null, best ? h('span', null, `최고 기록 ${fmtSec(best.sec)}`) : null),
       h('div', { class: 'drill-acts' },
         h('button', { class: 'btn soft sm sq', 'data-fk': `dr-${d.id}-minus`, 'aria-label': `${d.name} 체크 하나 지우기`, disabled: d.done === 0, onclick: () => bump(date, d.id, -1) }, icon('minus', 18)),
         keys ? h('button', { class: 'btn soft sm' + (d.timed || pronTab ? ' sq' : ''), 'data-fk': `dr-${d.id}-keys`, 'aria-label': `${d.name} 건반으로 연습`, onclick: () => openScaleTrainer({ date, drillId: rt && rt.pron ? undefined : d.id, pat: rt ? drillPat(date, d.id) || undefined : undefined }) }, icon('piano', 18), d.timed || pronTab ? null : '건반') : null,
-        rt && rt.song ? h('button', { class: 'btn soft sm', 'data-fk': `dr-${d.id}-song`, 'aria-label': '노래에 적용하는 방법 (27~30번) 보기', onclick: openSongTips }, '방법') : null,
+        rt && rt.song ? h('button', { class: 'btn soft sm', 'data-fk': `dr-${d.id}-song`, 'aria-label': '노래에 적용하는 방법 (27~30번) 보기', onclick: () => openSongTips(date) }, '방법') : null,
         pronTab ? h('button', { class: 'btn soft sm', 'data-fk': `dr-${d.id}-pron`, 'aria-label': `${d.name}: 발음 찾기 열기`, onclick: () => openPron(date, pronTab) }, pronTab === 'C' ? '가사 바꾸기' : rt ? '고르기' : '발음 찾기') : null,
         rt && rt.rec && isToday ? h('button', { class: 'btn soft sm', 'data-fk': `dr-${d.id}-rec`, 'aria-label': '마지막 1회 녹음하기', onclick: () => openRecorder(date) }, h('span', { class: 'dot red' }), '녹음') : null,
         d.timed ? h('button', { class: 'btn soft sm', 'data-fk': `dr-${d.id}-timer`, 'aria-label': `${d.name} 시간 재기${goalSec ? `, 목표 ${goalSec}초` : ''}`, onclick: () => openStopwatch(date, d.id) }, icon('timer', 18), '재기') : null,
@@ -4245,9 +4582,10 @@ function openGuide() {
     const row = bk => {
       const L = B.log[bk.no] || {}, cur = B.cur === bk.no;
       const d = cur ? '오늘의 스케일' : L.a ? `${fmtMD(L.a)} 잘 됨` : L.s ? `${fmtMD(L.s)}부터` : '';
+      const badge = bk.role === 'temporary' ? '단기 교정' : bk.role === 'rescue' ? '연결 보조' : '';
       return h('li', { class: (cur ? 'cur' : '') + (L.a ? ' ok' : '') },
         h('button', { 'aria-label': `${bk.no}번 ${bk.name}${d ? `, ${d}` : ''}, 건반으로 열기`, onclick: () => { closeSheet(s, true); openScaleTrainer({ pat: bk.id }); } },
-          h('span', { class: 'n' }, bk.no), h('span', { class: 't' }, bk.name, h('small', { class: 'hint' }, bk.good && bk.good[0] ? bk.good[0] : bk.sound)), h('span', { class: 'd' }, d)));
+          h('span', { class: 'n' }, bk.no), h('span', { class: 't' }, bk.name, badge ? [' ', h('span', { class: 'wk-pill-temp' }, badge)] : null, h('small', { class: 'hint' }, bk.good && bk.good[0] ? bk.good[0] : bk.sound)), h('span', { class: 'd' }, d)));
     };
     const groups = [{ name: '매일 몸풀기', from: 1, to: 4, text: '③ 립트릴·텅트릴에서 매일 해요' }].concat(PR.STAGES);
     return h('div', null, groups.map(g => h('div', { class: 'book-grp' }, h('p', { class: 'lbl' }, `${g.name} (${g.from}~${g.to}번)`), h('p', { class: 'hint' }, g.text),
@@ -4255,14 +4593,16 @@ function openGuide() {
   };
   const body = h('div', { class: 'guide' },
     sec('이렇게 연습해요', h('ul', null, PR.PLAN.map(t => h('li', null, t))),
+      rOn ? AxisBalanceBar(todayStr()) : null,
       rOn ? h('button', { class: 'btn ink wide', onclick: () => { closeSheet(s, true); openSession(); } }, icon('play', 18), '오늘 연습 따라 하기') : null,
+      h('button', { class: 'btn soft wide', 'data-fk': 'guide-weak', style: rOn ? 'margin-top:8px' : '', onclick: () => { closeSheet(s, true); openWeaknessGuide(todayStr()); } }, '약점별 맞춤 스케일 보기'),
       h('p', { class: 'hint' }, 'Singing for the Stars (세스 릭스, Seth Riggs)의 연습으로 짰어요. 히싱·개호흡은 원래 하던 그대로예요.')),
     sec('⛔ 목 보호 규칙', h('ul', null, PR.STOP_RULES.map(t => h('li', null, t)))),
     sec('책의 주의 사항', h('ul', null, PR.CAUTIONS.map(t => h('li', null, t)))),
     sec(`노래 전 루틴 (약 ${RT_MIN}분)`, steps, h('p', { class: 'hint' }, `①~③단계 = ${LIGHT_NAMES} (목 보호 규칙 2번)`), weekSeg),
     sec('용어 풀이', WordList()),
     sec('책의 순서', h('ul', null, SK.PARTS.map(p => h('li', null, h('b', null, `${p.name} (${p.range})`), ' ', p.text)))),
-    sec(`스케일 목록 (오늘: ${S.settings.book.cur}번)`, h('p', { class: 'hint' }, '번호를 누르면 피아노 화면에서 열려요. 스케일은 위에서부터 하나씩 넘어가요.'), logList()),
+    sec(`스케일 목록 (오늘: ${S.settings.book.cur}번)`, h('p', { class: 'hint' }, '번호를 누르면 피아노 화면에서 열려요. 5~13번은 연결 전 단기 교정용이고, 2부(14~26번)에 들어가면 5가지 영역을 골고루 복습해요.'), logList()),
     sec('3부 노래에 적용 (27~30번)', SongTips()),
     sec('노래할 때 기억할 것', h('ul', null, PR.CUES.map(c => h('li', null, h('b', null, c[0]), ' ', c[1])), h('li', null, PR.CUE_ONE))),
     sec('오늘의 기록', h('p', { class: 'hint' }, '따로 쓰지 않아도 이 자리에 모여요. ‘돌아보기’의 ‘오늘의 기록’에서 빈칸을 바로 채울 수 있어요.'),
@@ -4271,17 +4611,21 @@ function openGuide() {
 }
 /* 말 풀이: the words the book's instructions use */
 function WordList() { return h('dl', { class: 'words' }, SK.WORDS.map(([w, d]) => [h('dt', null, w), h('dd', null, d)])); }
-/* 3부: 27~30번, and 29번's vowel table */
-function SongTips() {
+/* 3부: 27~30번, and 29번's vowel table (prioritizes items matching today's active weakness) */
+function SongTips(date = todayStr()) {
+  const fk = activeFocus(date);
+  const items = PR.songPriority ? PR.songPriority(fk) : PR.SONG.map(t => ({ ...t, recommended: false }));
   return h('div', { class: 'song-tips' },
-    h('ol', { class: 'guide-steps' }, PR.SONG.map(t => h('li', null, h('b', null, `${t.no}번 ${t.name}`), h('p', null, t.text)))),
+    h('ol', { class: 'guide-steps' }, items.map(t => h('li', null,
+      h('b', null, `${t.no}번 ${t.name}`, t.recommended ? [' ', h('span', { class: 'pill blue' }, '오늘 약점 추천')] : null),
+      h('p', null, t.text)))),
     h('p', { class: 'lbl', style: 'margin-top:10px' }, '29번 모음 바꾸기 표'),
     h('div', { role: 'table', 'aria-label': '막히는 모음과 바꿔 볼 모음' },
       h('div', { class: 'vs-row', role: 'row' }, h('b', { role: 'columnheader' }, '막히는 모음'), h('span', { 'aria-hidden': 'true' }), h('b', { role: 'columnheader' }, '이걸로 시작')),
       PR.VOWEL_SUB.map(([a, b]) => h('div', { class: 'vs-row', role: 'row' }, h('span', { role: 'cell' }, a), h('span', { 'aria-hidden': 'true' }, '→'), h('span', { role: 'cell' }, b)))),
     h('p', { class: 'hint' }, '바꾼 모음으로 그 음을 시작한 뒤, 같은 자리에서 원래 모음으로 바꿔요.'));
 }
-function openSongTips() { openSheet({ title: '노래에 적용 (27~30번)', body: SongTips() }); }
+function openSongTips(date) { const d = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : todayStr(); openSheet({ title: '노래에 적용 (27~30번)', body: SongTips(d) }); }
 /* 오늘 연습 따라 하기: the routine one screen at a time — what to do now, why, and one big button */
 const READY_STEPS = ['바르게 서요: 머리·가슴·골반이 한 줄로, 짝다리나 구부정하게 서지 않기', '숨을 크게 세 번 들이쉬고 내쉬어요', '목과 어깨를 천천히 돌리고 기지개를 켜요', '조금이라도 목이 아프거나 감기 기운이 있으면 오늘은 쉬어요'];
 function openSession() {
@@ -4330,8 +4674,11 @@ function openSession() {
     if (st.k === 'intro') {
       return [h('div', { class: 'ses-h' }, h('h2', null, `오늘 연습 (약 ${routineMin(date)}분)`)),
         h('p', { class: 'ses-lead' }, '화면이 한 단계씩 안내해요. 각 단계에서 큰 버튼 하나만 누르면 돼요. 피아노는 알아서 반음씩 올라갔다 내려와요.'),
+        ConditionTip(date),
         rest ? h('p', { class: 'hint warn' }, `어제 끝난 후 목 상태가 ${restInfo(date)}점이라 오늘은 ①~③단계만 해요 (목 보호 규칙).`) : null,
         LevelSeg(date, draw),
+        rest ? null : WeaknessBar(date, draw),
+        AxisBalanceBar(date),
         h('ol', { class: 'ses-plan' }, PR.STEPS.map((x, k) => (rest && !PR.GROUPS[k].light ? null : h('li', null, h('b', null, `${PR.GROUPS[k].n} ${x.name}`), h('span', { class: 'ses-line' }, stepLine(date, PR.GROUPS[k]).replace(/^\S+ /, '')), h('small', null, x.why))))),
         h('details', { class: 'sc-more' }, h('summary', null, '책의 1~30번 중에 뭘 하나요?'), h('ul', null, PR.PLAN.slice(1).map(t => h('li', null, t))))];
     }
@@ -4351,15 +4698,21 @@ function openSession() {
     if (st.k === 'keys') {
       const pat = drillPat(date, st.id), bk = bookOf(pat), rt = PR.BY_ID[st.id], d = item(st.id), ph = d && phaseOf(d);
       const isBook = !!rt.book, plan = isBook ? bookPlan(date) : null, isCur = isBook && bk && !plan.keep && bk.no === S.settings.book.cur;
-      const kind = !isBook || !bk ? '' : plan.keep && bk.no === plan.main ? '유지 · ' : bk.no !== plan.main ? '복습 · ' : '';
+      const rd = isBook && bk && plan && plan.reviewDetails ? plan.reviewDetails.find(r => r.no === bk.no) : null;
+      const kind = !isBook || !bk ? ''
+        : plan.keep && bk.no === plan.main ? '유지 · '
+        : bk.no !== plan.main ? (rd && rd.kind === 'weak' ? (rd.temporary ? '단기 교정 · ' : '약점 맞춤 · ') : '균형 복습 · ')
+        : '';
       const stg = isBook && bk && !kind ? stageOf(bk.no) : null, v = bk && bk.v ? bk.v[vowelAt(bk)] : null;
       const name = isBook ? '오늘의 스케일' : rt.name;
       return [title(st, name), line(st), why(PR.STEPS[st.g].why),
         bk ? h('div', { class: 'ses-ex' },
           h('b', null, isBook ? `${kind}${bk.no}번 ${bk.name}` : ph ? ph.label : bk.name),
+          rd && rd.reason && bk.no !== plan.main ? h('p', { class: 'hint' }, rd.reason) : null,
           v ? h('p', { class: 'ses-say' }, h('b', null, '부를 소리 '), `${v[0] ? `(${v[0]}) ` : ''}${v[1]}${v[2] && v[2] !== v[1] ? ` · ${v[2]}` : ''}`, bk.v.length > 1 ? h('small', { class: 'hint' }, ' 한 번 다 하면 다음 소리로') : null) : null,
           stg ? h('p', { class: 'hint' }, `지금 단계: ${stg.name} (${stg.to - stg.from + 1}개 중 ${bk.no - stg.from + 1}번째) — ${stg.text}`) : null,
           h('p', { class: 'ses-how' }, bk.how),
+          bk.caution ? h('p', { class: 'wk-caution' }, `주의: ${bk.caution}`) : null,
           bk.good ? h('div', { class: 'sc-good' }, h('b', null, '이런 데 좋아요'), h('ul', null, bk.good.map(t => h('li', null, t)))) : null,
           bk.text.length ? h('details', { class: 'sc-more' }, h('summary', null, '방법 더 보기'), h('ul', null, bk.text.map(t => h('li', null, t)))) : null) : null,
         h('button', { class: 'btn ink wide ses-big', disabled: !!(d && d.done >= d.target), onclick: () => { begin(); openScaleTrainer({ date, drillId: st.id, pat, autostart: true, onClose: () => { draw(); if (doneOf(st)) setTimeout(() => { if (steps[i] === st) go(i + 1); }, 600); } }); } }, icon('piano', 18), '피아노 켜고 따라 부르기'),
@@ -4372,12 +4725,18 @@ function openSession() {
     if (st.k === 'song') {
       const d = item(st.id), ph = d && phaseOf(d), k = ph ? PR.BY_ID.rs_song.ph.findIndex(x => x[0] === ph.label) : 0;
       const m = PR.SONG[Math.max(0, k)];
+      const fk = activeFocus(date), w = fk && PR.weaknessOf ? PR.weaknessOf(fk) : null;
+      const isRec = !!(w && w.songEx && w.songEx.includes(m.no));
       return [title(st, '노래에 적용'), line(st), why(PR.STEPS[4].why),
         h('p', { class: 'ses-lead' }, '연습하는 노래에서 고음이 막히는 곳 한 군데를 골라, 그 앞뒤 한 소절을 아래 방법으로 불러요.'),
-        h('div', { class: 'ses-ex' }, h('b', null, m.name), h('p', { class: 'ses-how' }, m.text), m.good ? h('p', { class: 'hint' }, `이런 데 좋아요: ${m.good}`) : null,
+        h('div', { class: 'ses-ex' },
+          h('b', null, m.name, isRec ? [' ', h('span', { class: 'pill blue' }, '오늘 약점 추천')] : null),
+          h('p', { class: 'ses-how' }, m.text), m.good ? h('p', { class: 'hint' }, `이런 데 좋아요: ${m.good}`) : null,
           m.no === 29 ? h('div', { class: 'song-tips' }, PR.VOWEL_SUB.map(([a, b]) => h('div', { class: 'vs-row' }, h('span', null, a), h('span', { 'aria-hidden': 'true' }, '→'), h('span', null, b)))) : null),
         h('button', { class: 'btn ink wide ses-big', disabled: doneOf(st), onclick: () => check(st) }, icon('check', 18), doneOf(st) ? '4가지 다 했어요' : '불러 봤어요 → 다음 방법'),
-        h('div', { class: 'ses-sub' }, h('button', { class: 'link', onclick: openSongTips }, '4가지 방법 모두 보기'))];
+        h('div', { class: 'ses-sub' },
+          m.no === 29 ? h('button', { class: 'btn soft sm', 'data-fk': 'ses-pron', onclick: () => { closeSheet(s, true); openPron(date, 'A'); } }, '발음 찾기 열기') : null,
+          h('button', { class: 'link', onclick: () => openSongTips(date) }, '4가지 방법 모두 보기'))];
     }
     /* end */
     const list = steps.filter(x => x.id).map(x => ({ x, d: item(x.id) }));
@@ -6381,7 +6740,7 @@ function afterLoad() {
   setTimeout(() => checkUpdate(false), 5000);
   Native.lastCrash().then(t => { if (t) setTimeout(() => toast('지난번에 앱이 갑자기 멈췄어요', { action: '기록 보기', onAction: () => openCrash(t) }), 1500); });
   if (Sync.on()) setTimeout(() => Sync.run(), 1500);
-  if (!Native.isNative || window.SD_TEST) window.__sdTest = { openImport, openRecDetail, exportBackup, backupJSON, mergeDay, makeZip, S, normDay, hasContent, mergeSettings, normSettings, restDay, soreSince, insertRoutine, removeRoutine, hissWeek, render, markStop, stopTimer, openPron, openGuide, openAfterSheet, summaryText, drillsAllDone, tickTimer, Sync, Cloud, OTA, openLogin, openUpdate, checkUpdate, fp, queueWrite, flushWrites, storeAudio, audioBlob, AUD, afterLogin, audioWhy: () => audioWhy, onAppPause, onAppResume, Synth, Piano, Sound, openScaleTrainer, merge3, mergeList, mergeSet3, dayBase, setBase, bookPlan, drillPat, drillList, openSession, bookRound };
+  if (!Native.isNative || window.SD_TEST) window.__sdTest = { openImport, openRecDetail, exportBackup, backupJSON, mergeDay, makeZip, S, normDay, hasContent, mergeSettings, normSettings, restDay, soreSince, insertRoutine, removeRoutine, hissWeek, render, markStop, stopTimer, openPron, openGuide, openAfterSheet, summaryText, drillsAllDone, tickTimer, Sync, Cloud, OTA, openLogin, openUpdate, checkUpdate, fp, queueWrite, flushWrites, storeAudio, audioBlob, AUD, afterLogin, audioWhy: () => audioWhy, onAppPause, onAppResume, Synth, Piano, Sound, openScaleTrainer, merge3, mergeList, mergeSet3, dayBase, setBase, bookPlan, drillPat, drillList, openSession, bookRound, activeFocus, setFocus, openWeaknessGuide };
   const R = S.settings.reminder;
   /* the switch stays on: once notifications are allowed again, the reminder comes back by itself */
   if (R.on) Native.ensureReminder(R.h, R.m, REMIND_TEXT).catch(() => {});
