@@ -990,11 +990,12 @@ function guardUnsaved(isDirty, close) {
   confirmSheet({ title: '저장하지 않은 내용이 있어요', text: '적은 내용을 버리고 닫을까요?', ok: '버리고 닫기', danger: true, onOk: close });
   return false;
 }
-function confirmSheet({ title, text, ok, danger, onOk }) {
+function confirmSheet({ title, text, ok, danger, onOk, returnFocus }) {
   let s = null;
   const yes = h('button', { class: 'btn ' + (danger ? 'redb' : 'ink'), onclick: () => { closeSheet(s, true); onOk(); } }, ok || '확인');
   const no = h('button', { class: 'btn soft', 'data-autofocus': '', onclick: () => closeSheet(s, true) }, '취소');
   s = openSheet({ title, body: h('p', { class: 'confirm-text' }, text || ''), foot: [no, yes] });
+  if (returnFocus) s.prevFocus = returnFocus;
 }
 function field(label, control, hint) {
   return h('div', { class: 'field' }, h('span', { class: 'lbl' }, label), control, hint ? h('span', { class: 'hint' }, hint) : null);
@@ -3794,7 +3795,7 @@ function openRecDetail(date, id) {
       h('div', { class: 'btn-row' },
         r.aud ? h('button', { class: 'btn soft', onclick: () => shareRec(curDate, live()) }, icon('share', 18), '보내기') : null,
         r.aud && Native.isNative ? h('button', { class: 'btn soft', onclick: () => saveRecToPhone(curDate, live()) }, icon('down', 18), '폰에 저장') : null,
-        h('button', { class: 'btn ghost danger', onclick: () => { closeSheet(s, true); confirmDeleteRec(curDate, id); } }, icon('trash', 18), '삭제'))),
+        h('button', { class: 'btn ghost danger', onclick: () => { closeSheet(s, true); confirmDeleteRec(curDate, id, s.prevFocus); } }, icon('trash', 18), '삭제'))),
     onClose: () => {
       document.removeEventListener('player-tick', onTick);
       savers.forEach(f => f.flush());
@@ -3811,10 +3812,10 @@ function openRecDetail(date, id) {
   };
   document.addEventListener('player-tick', onTick);
 }
-function confirmDeleteRec(date, id) {
+function confirmDeleteRec(date, id, returnFocus) {
   const r = findRec(date, id);
   if (!r) return;
-  confirmSheet({ title: '이 녹음을 지울까요?', text: `‘${r.title || '녹음'}’을(를) 지우면 되돌릴 수 없어요. 필요하면 먼저 ‘보내기’나 ‘폰에 저장’으로 파일을 남겨 두세요.`, ok: '지우기', danger: true, onOk: async () => {
+  confirmSheet({ returnFocus, title: '이 녹음을 지울까요?', text: `‘${r.title || '녹음'}’을(를) 지우면 되돌릴 수 없어요. 필요하면 먼저 ‘보내기’나 ‘폰에 저장’으로 파일을 남겨 두세요.`, ok: '지우기', danger: true, onOk: async () => {
     Player.release(id, r.aud);
     const e = S.days[date];
     if (!e) return;
@@ -5500,10 +5501,26 @@ function AllRecsPanel() {
       if (start == null) return;
       pending.delete(block);
       const end = Math.min(start + size, rows.length);
+      // Browser find can select a title while the controls are still pending.
+      const sel = window.getSelection?.();
+      const hit = sel?.setBaseAndExtent && !sel.isCollapsed && sel.anchorNode?.nodeType === Node.TEXT_NODE &&
+        block.contains(sel.anchorNode) && sel.anchorNode === sel.focusNode;
+      const offset = hit ? Math.min(sel.anchorOffset, sel.focusOffset) : -1;
+      const match = hit ? sel.toString() : '';
+      const index = hit ? start + sel.anchorNode.textContent.slice(0, offset).split('\n').length - 1 : -1;
+      block.replaceChildren();
       block.style.removeProperty('height');
       for (let i = start; i < end; i++) {
         const row = appendRow(block, i);
         if (box.isConnected) Player.paintRow(row, Player.isCur(rows[i].r.id), Player.eng());
+        if (i === index && match) {
+          for (const label of $$('.rec-title,.rec-song', row)) {
+            const at = label.textContent.indexOf(match);
+            if (at < 0) continue;
+            sel.setBaseAndExtent(label.firstChild, at, label.firstChild, at + match.length);
+            break;
+          }
+        }
       }
     };
     for (let start = 0; start < rows.length; start += size) {
@@ -5518,7 +5535,17 @@ function AllRecsPanel() {
       block.style.containIntrinsicHeight = 'auto ' + block.style.height;
       box.append(block);
       pending.set(block, start);
-      if (!start || restore) fill(block);
+      // Resolve the bottom edge before the browser computes an End-key jump.
+      if (end === rows.length) block.style.contentVisibility = 'visible';
+      if (!start || restore || end === rows.length) fill(block);
+      else {
+        // One text node per pending block keeps titles searchable without building players.
+        const titles = rows.slice(start, end).map(({ r }) => {
+          const title = String(r.title || '녹음');
+          return (r.songTitle && !title.startsWith(r.songTitle) ? title + ' ' + r.songTitle : title).replace(/[\r\n]/g, ' ');
+        });
+        block.append(h('div', { class: 'rec-titles', style: 'line-height:' + (89 + headers*45/titles.length) + 'px' }, titles.join('\n')));
+      }
     }
     const observer = window.IntersectionObserver && new IntersectionObserver(entries => {
       if (box.isConnected) for (const entry of entries) if (entry.isIntersecting) fill(entry.target);

@@ -252,6 +252,7 @@ input[type=search]::-webkit-search-cancel-button{-webkit-appearance:none}
 .rec-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px}
 .recs{display:grid}
 .rec-block{display:grid;content-visibility:auto}
+.rec-titles{white-space:pre;overflow:hidden;color:var(--ink-3)}
 .recs .rec-block:not(:last-child) .rec:last-child{border-bottom:1px dashed var(--rule)}
 .rec{display:grid;grid-template-columns:46px minmax(0,1fr) auto;grid-template-areas:"play top star" "play bar more";column-gap:12px;align-items:center;padding:10px 0;border-bottom:1px dashed var(--rule)}
 .recs .rec:last-child{border-bottom:0}

@@ -4,9 +4,14 @@ const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const roots = process.argv.slice(2).map(p => path.resolve(p));
-if (require.main === module) assert.equal(roots.length, 3);
+// BLOCKS=12 node tests/recorder-perf.cjs work/ota/www work/c288/www www > work/stop.jsonl
+const blocks = Number(process.env.BLOCKS || 0);
+if (require.main === module) {
+  assert(Number.isInteger(blocks) && blocks>=0 && blocks%6===0);
+  assert.equal(roots.length, 3);
+}
 const url = 'http://127.0.0.1:3199/';
-const labels = ['main', 'initial', 'candidate'];
+const labels = blocks ? ['release', 'c288bcc', 'candidate'] : ['main', 'initial', 'candidate'];
 
 async function seed() {
   const days = [], audio = [];
@@ -240,7 +245,17 @@ async function recovery(page, main) {
 }
 
 // Keep the library fixed and exercise the real recorder repeatedly in the same page.
-async function controls({main, split}) {
+async function controls({main, split, benchmark}) {
+  // Record the first paint of the button text separately from the historical
+  // two-frame proxy. The observer can report asynchronously, even after discard.
+  const paints = new Map();
+  if (benchmark) {
+    new PerformanceObserver(list => {
+      for (const e of list.getEntries()) if (e.identifier.startsWith('save-')) {
+        paints.set(e.identifier,e.renderTime);
+      }
+    }).observe({type:'element'});
+  }
   // In a separate diagnostic run, time the browser API within the click handler.
   const api = {};
   if (split) for (const key of ['resume','stop']) {
@@ -253,7 +268,10 @@ async function controls({main, split}) {
           const begin = performance.now();
           api.delivery = begin-start;
           try { return onstop.call(this,event); }
-          finally { api.review = performance.now()-begin; }
+          finally {
+            api.review = performance.now()-begin;
+            if (benchmark) btn('저장하기').setAttribute('elementtiming','save-'+results.length);
+          }
         };
       }
       try { return method.apply(this,args); }
@@ -283,6 +301,7 @@ async function controls({main, split}) {
       await until(ready);
       row[key+'DOM'] = +(performance.now()-start).toFixed(2);
       if (split && key==='stop') {
+        if (benchmark) row.stopStart = start;
         row.delivery = +api.delivery.toFixed(2);
         row.review = +api.review.toFixed(2);
       }
@@ -297,8 +316,18 @@ async function controls({main, split}) {
     await wait(520+i*3);
     await press('stop',main?'끝내기':'녹음 중지',()=>btn('저장하기'));
     results.push(row);
+    // Keep the rendered element connected through delivery of its timing entry.
+    if (benchmark) await wait(100);
     btn('버리고 다시 녹음').click();
     await until(()=>btn('녹음 시작'));
+  }
+  if (benchmark) {
+    await wait(250);
+    results.forEach((row,i)=>{
+      const painted = paints.get('save-'+i);
+      row.paint = painted ? +(painted-row.stopStart).toFixed(2) : null;
+      delete row.stopStart;
+    });
   }
   return results;
 }
@@ -367,7 +396,8 @@ async function main() {
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE_PATH, args:['--use-fake-device-for-media-stream','--autoplay-policy=no-user-gesture-required']});
   try {
     const orders = [[0,1,2],[2,1,0],[1,2,0],[0,2,1],[2,0,1],[1,0,2]];
-    for (let i=0;i<Number(process.env.ROUNDS || (process.env.STRESS || process.env.RECOVERY ? 1 : 6));i++) for (const j of orders[i%6]) {
+    const rounds = blocks || Number(process.env.ROUNDS || (process.env.STRESS || process.env.RECOVERY ? 1 : 6));
+    for (let i=0;i<rounds;i++) for (const j of orders[i%orders.length]) {
       if (process.env.STRESS && process.env.STRESS!==labels[j]) continue;
       const page = await browser.newPage({viewport:{width:390,height:844},timezoneId:'Asia/Seoul',isMobile:true,hasTouch:true});
       const errors = [];
@@ -391,8 +421,8 @@ async function main() {
         await page.close();
         continue;
       }
-      if (process.env.CONTROLS) {
-        const timings = await page.evaluate(controls, {main:opts.main, split:!!process.env.SPLIT});
+      if (blocks || process.env.CONTROLS) {
+        const timings = await page.evaluate(controls, {main:opts.main, split:!!(blocks || process.env.SPLIT), benchmark:!!blocks});
         assert.deepEqual(errors,[]);
         console.log(JSON.stringify({version:labels[j], round:i+1, timings}));
         await page.close();

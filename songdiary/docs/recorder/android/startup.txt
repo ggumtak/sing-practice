@@ -1,0 +1,24 @@
+[main]
+12-12 12:54:16.910  2022  2022 I cr_WVCFactoryProvider: Loaded version=113.0.5672.136 minSdkVersion=1 isBundle=false multiprocess=true packageId=2
+12-12 12:54:40.291  2022  2022 D Capacitor: Loading app at https://localhost
+12-12 12:54:42.881  2022  2022 D Capacitor: App resumed
+12-12 12:54:45.117  2022  2252 D Capacitor: Handling local request: https://localhost/
+12-12 12:56:24.552  2022  2022 E chromium: [ERROR:aw_browser_terminator.cc(156)] Renderer process (2251) crash detected (code 5).
+12-12 12:56:24.627  2022  2022 W SongDiary: WebView renderer gone; recreating the activity, crashed=true
+12-12 12:56:33.024  2022  2022 D Capacitor: Loading app at https://localhost
+12-12 12:56:33.883  2022  2252 D Capacitor: Handling local request: https://localhost/
+12-12 12:56:34.018  2022  2022 D Capacitor: App resumed
+12-12 12:56:22.539  2251  2311 F DEBUG   : signal 0 (SIGTRAP), code 128 (SI_KERNEL), fault addr --------
+12-12 12:56:22.589  2251  2311 F DEBUG   :       #00 pc 000000000191356a  /product/app/webview/webview.apk!libwebviewchromium.so (offset 0x6f1b000) (BuildId: f91274aba2c3932b2c24b5323fd164aceb07dba8)
+[d821]
+12-12 12:57:56.458  3191  3191 I cr_WVCFactoryProvider: Loaded version=113.0.5672.136 minSdkVersion=1 isBundle=false multiprocess=true packageId=2
+12-12 12:58:13.569  3191  3191 D Capacitor: Loading app at https://localhost
+12-12 12:58:17.154  3191  3191 D Capacitor: App resumed
+12-12 12:58:19.277  3191  3307 D Capacitor: Handling local request: https://localhost/
+12-12 12:59:59.250  3191  3191 E chromium: [ERROR:aw_browser_terminator.cc(156)] Renderer process (3308) crash detected (code 5).
+12-12 12:59:59.302  3191  3191 W SongDiary: WebView renderer gone; recreating the activity, crashed=true
+12-12 13:00:08.666  3191  3191 D Capacitor: Loading app at https://localhost
+12-12 13:00:09.718  3191  3306 D Capacitor: Handling local request: https://localhost/
+12-12 13:00:09.817  3191  3191 D Capacitor: App resumed
+12-12 12:59:57.530  3308  3346 F DEBUG   : signal 0 (SIGTRAP), code 128 (SI_KERNEL), fault addr --------
+12-12 12:59:57.547  3308  3346 F DEBUG   :       #00 pc 000000000191356a  /product/app/webview/webview.apk!libwebviewchromium.so (offset 0x6f1b000) (BuildId: f91274aba2c3932b2c24b5323fd164aceb07dba8)
