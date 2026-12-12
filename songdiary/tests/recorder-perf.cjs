@@ -4,7 +4,7 @@ const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const roots = process.argv.slice(2).map(p => path.resolve(p));
-assert.equal(roots.length, 3);
+if (require.main === module) assert.equal(roots.length, 3);
 const url = 'http://127.0.0.1:3199/';
 const labels = ['main', 'initial', 'candidate'];
 
@@ -139,8 +139,12 @@ async function run({main, old, long}) {
   await sleep(330);
   q('.tab[data-tab=songs]').click();
   await until(() => q('[data-fk=seg-recs]'));
+  const listStart = now();
   await measure('library', () => q('[data-fk=seg-recs]').click(), () => q('.recs .rec'));
-  if (document.querySelectorAll('#view .recs .rec').length !== 2881) throw Error('missing rows');
+  // The first screen is usable before every offscreen player has been built.
+  const complete = () => document.querySelectorAll('#view .recs .rec').length === 2881;
+  const immediate = complete();
+  if (immediate) m.allRows = m.library;
   await sleep(250);
   const intervals = [], scroll = now();
   let prev = scroll;
@@ -153,12 +157,19 @@ async function run({main, old, long}) {
   m.scroll = Math.round(prev-scroll);
   m.frame95 = +intervals.sort((a,b)=>a-b)[56].toFixed(1);
   m.slowFrames = intervals.filter(t=>t>33.4).length;
+  if (!immediate) {
+    await until(complete);
+    m.allRows = Math.round(now()-listStart);
+  }
+  const end = now();
   await sleep(150);
-  for (const [k,a,b] of [['boot',0,start],['flow',start,beforeList],['save',save,played],['list',beforeList,scroll],['scroll',scroll,prev]]) {
+  for (const [k,a,b] of [['boot',0,start],['flow',start,beforeList],['save',save,played],['list',beforeList,scroll],['scroll',scroll,prev],['fill',prev,end]]) {
     const durations = tasks.filter(([t])=>t>=a && t<b).map(([,d])=>d);
     m[k+'Tasks'] = durations.length;
     m[k+'Max'] = Math.max(0,...durations);
   }
+  const ids = [...document.querySelectorAll('#view .recs .rec')].map(r=>r.dataset.rec);
+  if (new Set(ids).size!==2881 || ids.at(-1)!=='sample-480-0') throw Error('missing or duplicate row');
   const days = await SD.Store.all('days');
   const takes = days.flatMap(([,d])=>d.recs).filter(r=>r.src==='mic');
   if (takes.length!==1 || takes[0].song !== (old?'오래된 곡':null) || await SD.Store.get('meta','recDraft')) throw Error('persistence');
@@ -228,6 +239,130 @@ async function recovery(page, main) {
   assert.deepEqual(check,[1,'오래된 곡',2881,false,false]);
 }
 
+// Keep the library fixed and exercise the real recorder repeatedly in the same page.
+async function controls({main, split}) {
+  // In a separate diagnostic run, time the browser API within the click handler.
+  const api = {};
+  if (split) for (const key of ['resume','stop']) {
+    const method = MediaRecorder.prototype[key];
+    MediaRecorder.prototype[key] = function(...args) {
+      const start = performance.now();
+      if (key==='stop') {
+        const onstop = this.onstop;
+        this.onstop = function(event) {
+          const begin = performance.now();
+          api.delivery = begin-start;
+          try { return onstop.call(this,event); }
+          finally { api.review = performance.now()-begin; }
+        };
+      }
+      try { return method.apply(this,args); }
+      finally { api[key] = performance.now()-start; }
+    };
+  }
+  const frame = () => new Promise(resolve=>requestAnimationFrame(resolve));
+  const wait = ms => new Promise(resolve=>setTimeout(resolve,ms));
+  const btn = t => [...document.querySelectorAll('.sheet.open button')].find(b=>b.textContent===t);
+  const results = [];
+  async function until(fn) {
+    const end = performance.now()+8000;
+    while (!fn()) { if (performance.now()>end) throw Error(String(fn)); await frame(); }
+  }
+  await until(()=>document.querySelector('[data-fk=quick-record]'));
+  document.querySelector('[data-fk=quick-record]').click();
+  await until(()=>btn('녹음 시작'));
+  await wait(350);
+  for (let i=0;i<8;i++) {
+    const row = {};
+    const press = async (key, name, ready) => {
+      const button = btn(name);
+      const start = performance.now();
+      button.click();
+      row[key+'Handler'] = +(performance.now()-start).toFixed(2);
+      if (split) row[key+'API'] = +api[key].toFixed(2);
+      await until(ready);
+      row[key+'DOM'] = +(performance.now()-start).toFixed(2);
+      if (split && key==='stop') {
+        row.delivery = +api.delivery.toFixed(2);
+        row.review = +api.review.toFixed(2);
+      }
+      await frame(); await frame();
+      row[key] = +(performance.now()-start).toFixed(2);
+    };
+    btn('녹음 시작').click();
+    await wait(640+i*3);
+    btn(main?'잠깐 멈춤':'일시정지').click();
+    await wait(160);
+    await press('resume',main?'이어서':'녹음 재개',()=>document.querySelector('.recorder.on:not(.paused)'));
+    await wait(520+i*3);
+    await press('stop',main?'끝내기':'녹음 중지',()=>btn('저장하기'));
+    results.push(row);
+    btn('버리고 다시 녹음').click();
+    await until(()=>btn('녹음 시작'));
+  }
+  return results;
+}
+
+// Measure the original 2,880 takes without inserting a new one. Include the cost of
+// offscreen work and a jump to the oldest recording while the list is still filling.
+async function historyScreen() {
+  const q = s => document.querySelector(s);
+  const frame = () => new Promise(resolve=>requestAnimationFrame(resolve));
+  const wait = ms => new Promise(resolve=>setTimeout(resolve,ms));
+  const now = () => performance.now();
+  const until = async f => {
+    const end = now()+15000;
+    while (!f()) { if (now()>end) throw Error(String(f)); await frame(); }
+  };
+  await until(()=>q('[data-fk=quick-record]'));
+  q('.tab[data-tab=songs]').click();
+  await until(()=>q('[data-fk=seg-recs]'));
+  await wait(350);
+  const start=now();
+  q('[data-fk=seg-recs]').click();
+  await until(()=>q('#view .rec'));
+  await frame(); await frame();
+  const visible=now();
+  const rows = ()=>document.querySelectorAll('#view .recs .rec');
+  const immediate = rows().length===2880;
+  const times=[];
+  await wait(250);
+  const scroll=now();
+  let t=scroll;
+  for (let i=0;i<60;i++) {
+    window.scrollBy({top:120,behavior:'instant'});
+    await frame();
+    times.push(now()-t);
+    t=now();
+  }
+  const end=now();
+  if (scrollY<6000) throw Error('short scroll');
+  window.scrollTo(0,document.documentElement.scrollHeight);
+  const last='[data-rec="sample-480-0"]';
+  await until(()=>q(last));
+  const jump=now();
+  await until(()=>rows().length===2880);
+  const done=now();
+  const ids=[...rows()].map(r=>r.dataset.rec);
+  if (new Set(ids).size!==2880 || ids[0]!=='sample-1-5' || ids.at(-1)!=='sample-480-0') throw Error('row order/count');
+  await wait(200);
+  const stats=(a,b)=>tasks.filter(([t,d])=>t+d>a && t<b).map(([,d])=>d);
+  // Repaint via a favorite toggle at the far end. The same control must retain focus.
+  const star=q(last+' .star');
+  star.focus();
+  star.click();
+  await until(()=>q(last+' .star')?.getAttribute('aria-pressed')==='true');
+  if (document.activeElement.dataset.fk!==star.dataset.fk) throw Error('lost focus');
+  const best = [...document.querySelectorAll('#view button')].find(b=>b.textContent==='베스트만');
+  best.click();
+  await frame();
+  if (rows().length!==1 || !q(last)) throw Error('favorite filter');
+  return {visible:Math.round(visible-start),scroll:Math.round(end-scroll),
+    p95:+times.sort((a,b)=>a-b)[56].toFixed(1),jump:Math.round(jump-end),
+    allRows:Math.round((immediate?visible:done)-start),
+    renderTasks:stats(start,scroll),scrollTasks:stats(scroll,end),afterTasks:stats(end,done)};
+}
+
 async function main() {
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE_PATH, args:['--use-fake-device-for-media-stream','--autoplay-policy=no-user-gesture-required']});
   try {
@@ -249,6 +384,20 @@ async function main() {
       await page.evaluate(seed);
       await page.reload({waitUntil:'commit'});
       const opts = {main:j===0,old:i%2===0,long:!!process.env.STRESS};
+      if (process.env.HISTORY) {
+        const results = await page.evaluate(historyScreen);
+        assert.deepEqual(errors,[]);
+        console.log(JSON.stringify({version:labels[j],round:i+1,...results}));
+        await page.close();
+        continue;
+      }
+      if (process.env.CONTROLS) {
+        const timings = await page.evaluate(controls, {main:opts.main, split:!!process.env.SPLIT});
+        assert.deepEqual(errors,[]);
+        console.log(JSON.stringify({version:labels[j], round:i+1, timings}));
+        await page.close();
+        continue;
+      }
       if (process.env.RECOVERY) {
         await recovery(page, opts.main);
         assert.deepEqual(errors,[]);
@@ -265,4 +414,5 @@ async function main() {
     }
   } finally { await browser.close(); }
 }
-main().catch(e=>{console.error(e);process.exitCode=1;});
+module.exports = { seed };
+if (require.main === module) main().catch(e=>{console.error(e);process.exitCode=1;});

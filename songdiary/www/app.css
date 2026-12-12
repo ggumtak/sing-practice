@@ -251,6 +251,8 @@ input[type=search]::-webkit-search-cancel-button{-webkit-appearance:none}
 /* recordings */
 .rec-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px}
 .recs{display:grid}
+.rec-block{display:grid;content-visibility:auto}
+.recs .rec-block:not(:last-child) .rec:last-child{border-bottom:1px dashed var(--rule)}
 .rec{display:grid;grid-template-columns:46px minmax(0,1fr) auto;grid-template-areas:"play top star" "play bar more";column-gap:12px;align-items:center;padding:10px 0;border-bottom:1px dashed var(--rule)}
 .recs .rec:last-child{border-bottom:0}
 .play{grid-area:play;width:46px;height:46px;border-radius:50%;border:0;background:var(--ink);color:var(--on-ink);display:grid;place-items:center;padding:0}

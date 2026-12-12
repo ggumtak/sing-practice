@@ -1508,7 +1508,22 @@ function songSelect(date, current) {
     e.songs.forEach(s => { const k = normKey(s.title); todayKeys.add(k); g.append(h('option', { value: k }, s.title)); });
     sel.append(g);
   }
-  const others = Array.from(songLib().values()).filter(L => !todayKeys.has(L.key)).sort((a, b) => b.last.localeCompare(a.last));
+  // Match songLib's title and date precedence without allocating its notes and take history.
+  const choices = new Map();
+  for (const day of Object.keys(S.days).sort()) {
+    const entry = S.days[day];
+    for (const song of entry.songs) {
+      const key = normKey(song.title);
+      if (key && !todayKeys.has(key)) choices.set(key, { key, title: song.title, last: day });
+    }
+    for (const r of entry.recs) {
+      if (!r.song || todayKeys.has(r.song)) continue;
+      const choice = choices.get(r.song);
+      if (choice) choice.last = day;
+      else choices.set(r.song, { key: r.song, title: r.songTitle || r.song, last: day });
+    }
+  }
+  const others = Array.from(choices.values()).sort((a, b) => b.last.localeCompare(a.last));
   if (others.length) { const g = h('optgroup', { label: '다른 노래' }); others.forEach(L => g.append(h('option', { value: L.key }, L.title))); sel.append(g); }
   sel.value = current || '';
   return sel;
@@ -4145,26 +4160,35 @@ async function openRecorder(date) {
     acts.replaceChildren(actx ? h('p', { class: 'hint' }, '막대가 노랗게 변하면 폰을 조금 멀리 두세요.') : '', h('button', { class: 'btn redb big wide', onclick: begin }, h('span', { class: 'dot white' }), '녹음 시작'));
   };
   const recActs = () => {
-    const paused = stage === 'paused';
+    const toggle = h('button', { class: 'btn big ink', onclick: () => {
+      if (stage !== 'recording' && stage !== 'paused') return;
+      const pause = stage === 'recording';
+      try { if (pause) rec.pause(); else rec.resume(); } catch (e) { return; }
+      if (pause) { acc = elapsed(); mrStop(); }
+      else { segStart = performance.now(); if (mr) mr.audio.play().catch(() => {}); }
+      stage = pause ? 'paused' : 'recording';
+      box.classList.toggle('paused', pause);
+      status.textContent = pause ? '일시정지' : '녹음 중';
+      toggle.className = 'btn big ' + (pause ? 'redb' : 'ink');
+      toggle.replaceChildren(icon(pause ? 'mic' : 'pause', 20), pause ? '녹음 재개' : '일시정지');
+      mark.disabled = pause;
+      haptic(10);
+      if (mr) drawMr();
+    } }, icon('pause', 20), '일시정지');
+    const mark = h('button', { class: 'btn wide', onclick: () => {
+      const t = Math.round(elapsed() * 10) / 10;
+      marks.push({ id: uid('m'), t, text: '' }); drawMarks(); haptic(14); toast(`${fmtT(t)}에 표시했어요`);
+    } }, icon('flag', 20), '여기 표시');
     acts.replaceChildren(
-      h('div', { class: 'rc-row' },
-        rec && typeof rec.pause === 'function' ? h('button', { class: 'btn big ' + (paused ? 'redb' : 'ink'), onclick: () => {
-          if (stage === 'recording') { try { rec.pause(); } catch (e) { return; } acc = elapsed(); stage = 'paused'; box.classList.add('paused'); mrStop(); status.textContent = '일시정지'; }
-          else { try { rec.resume(); } catch (e) { return; } segStart = performance.now(); stage = 'recording'; box.classList.remove('paused'); if (mr) mr.audio.play().catch(() => {}); status.textContent = '녹음 중'; }
-          haptic(10); recActs(); drawMr();
-        } }, icon(paused ? 'mic' : 'pause', 20), paused ? '녹음 재개' : '일시정지') : null,
+      h('div', { class: 'rc-row' }, typeof rec.pause === 'function' ? toggle : null,
         h('button', { class: 'btn soft big', onclick: () => {
           if (stage !== 'recording' && stage !== 'paused') return;
           if (rec.state === 'inactive') return; // system stop already queued
           try { rec.stop(); } catch (err) { notice.textContent = '중지하지 못했어요. 다시 눌러 주세요.'; return; }
           clearInterval(tick); clearInterval(draftTick); durSec = elapsed(); stage = 'stopping'; mrStop();
           status.textContent = '녹음을 마무리하고 있어요…';
-          acts.replaceChildren();
-        } }, icon('stop', 20), '녹음 중지')),
-      h('button', { disabled: paused, class: 'btn wide', onclick: () => {
-        const t = Math.round(elapsed() * 10) / 10;
-        marks.push({ id: uid('m'), t, text: '' }); drawMarks(); haptic(14); toast(`${fmtT(t)}에 표시했어요`);
-      } }, icon('flag', 20), '여기 표시'));
+          for (const button of $$('button', acts)) button.disabled = true;
+        } }, icon('stop', 20), '녹음 중지')), mark);
     acts.querySelector('button').focus({ preventScroll: true });
   };
   const begin = () => {
@@ -4208,6 +4232,10 @@ async function openRecorder(date) {
     recActs(); drawMr();
   };
   const review = () => {
+    // Move focus while the old controls still exist. Reading layout after inserting
+    // the player and all song options would force a synchronous review layout.
+    sheet.sheet.querySelector('.sheet-body').scrollTop = 0;
+    sheet.head.focus({ preventScroll: true });
     stage = 'review'; S.recording = false;
     meter.hidden = true;
     drawMr();
@@ -4275,8 +4303,6 @@ async function openRecorder(date) {
       if (checked) bump(date, 'rt_rec', 1);
     };
     acts.replaceChildren(h('div', { class: 'rc-review' }, preview, field('이름', titleInp), field('어떤 노래의 녹음인가요?', songSel)), saveBtn, discard);
-    sheet.sheet.querySelector('.sheet-body').scrollTop = 0;
-    sheet.head.focus({ preventScroll: true });
   };
   idle();
 }
@@ -5454,12 +5480,76 @@ function AllRecsPanel() {
       !S.lib.best ? h('div', null, h('button', { class: 'btn soft mt', onclick: () => goSection('sec-recs') }, icon('mic', 18), '오늘 화면에서 녹음하기')) : null));
     return page;
   }
-  let last = '';
   const box = h('div', { class: 'recs' });
-  rows.forEach(({ d, r }) => {
-    if (d !== last) { last = d; box.append(h('div', { class: 'tl-d' }, h('button', { onclick: () => goDate(d) }, fmtMD(d)), h('span', { class: 'hint wd' + dowClass(d) }, WD[parseYmd(d).getDay()] + '요일'))); }
-    box.append(RecRow(r, d));
-  });
+  const appendRow = (parent, i) => {
+    const { d, r } = rows[i];
+    if (!i || rows[i-1].d !== d) parent.append(h('div', { class: 'tl-d' }, h('button', { onclick: () => goDate(d) }, fmtMD(d)), h('span', { class: 'hint wd' + dowClass(d) }, WD[parseYmd(d).getDay()] + '요일')));
+    const row = RecRow(r, d);
+    parent.append(row);
+    return row;
+  };
+  if (rows.length <= 64) {
+    rows.forEach((_, i) => appendRow(box, i));
+  } else {
+    // Reserve the entire scroll range. Fill visible blocks first and keep every row
+    // once built so keyboard navigation, focus restoration and the player still work.
+    const size = 16, pending = new Map();
+    const focused = document.activeElement.closest('[data-rec]')?.dataset.rec;
+    const fill = block => {
+      const start = pending.get(block);
+      if (start == null) return;
+      pending.delete(block);
+      const end = Math.min(start + size, rows.length);
+      block.style.removeProperty('height');
+      for (let i = start; i < end; i++) {
+        const row = appendRow(block, i);
+        if (box.isConnected) Player.paintRow(row, Player.isCur(rows[i].r.id), Player.eng());
+      }
+    };
+    for (let start = 0; start < rows.length; start += size) {
+      const block = h('div', { class: 'rec-block' });
+      const end = Math.min(start + size, rows.length);
+      let headers = 0, restore = false;
+      for (let i = start; i < end; i++) {
+        if (!i || rows[i-1].d !== rows[i].d) headers++;
+        if (focused === rows[i].r.id) restore = true;
+      }
+      block.style.height = ((end-start)*89 + headers*45) + 'px';
+      block.style.containIntrinsicHeight = 'auto ' + block.style.height;
+      box.append(block);
+      pending.set(block, start);
+      if (!start || restore) fill(block);
+    }
+    const observer = window.IntersectionObserver && new IntersectionObserver(entries => {
+      if (box.isConnected) for (const entry of entries) if (entry.isIntersecting) fill(entry.target);
+    }, { rootMargin: '800px 0px' });
+    if (observer) for (const block of pending.keys()) observer.observe(block);
+    // While swiping, spend the frame budget on the viewport, not distant rows.
+    // One anchor adjustment can follow each height change. Only throttle bursts,
+    // and bound the deferral so scroll anchoring cannot starve the remaining rows.
+    let lastScroll = 0, scrollUntil = 0, skipped = 0;
+    const scrolling = () => {
+      const now = performance.now();
+      if (now - lastScroll < 50) scrollUntil = now + 80;
+      lastScroll = now;
+    };
+    if (observer) window.addEventListener('scroll', scrolling, { passive: true });
+    const next = () => {
+      if (!box.isConnected || !pending.size) {
+        if (observer) {
+          observer.disconnect();
+          window.removeEventListener('scroll', scrolling);
+        }
+        return;
+      }
+      if (performance.now() >= scrollUntil || skipped >= 2) {
+        skipped = 0;
+        fill(pending.keys().next().value);
+      } else skipped++;
+      requestAnimationFrame(next);
+    };
+    requestAnimationFrame(next);
+  }
   page.append(box);
   return page;
 }
