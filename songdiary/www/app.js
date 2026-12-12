@@ -3913,10 +3913,10 @@ async function openImport(date, files, src) {
   });
 }
 /* next take number for a song on a day: one more than the highest so far ('밤양갱 3' after 1 and 3) */
-function nextTake(date, key) {
+function nextTake(date, key, title = songTitleFor(date, key)) {
   const e = S.days[date];
   const same = e ? e.recs.filter(x => (x.song || '') === (key || '')) : [];
-  const base = `${songTitleFor(date, key) || '녹음'} `;
+  const base = `${title || '녹음'} `;
   const nums = same.map(x => { const t = x.title || ''; return t.startsWith(base) && /^\d{1,3}$/.test(t.slice(base.length)) ? +t.slice(base.length) : 0; });
   return Math.max(0, ...nums, same.length) + 1;
 }
@@ -3984,26 +3984,32 @@ function pickMime() {
 }
 
 // Only compare playable takes of the same song (or two unassigned takes).
-function savedTakeSheet(date, take, checked) {
+function savedTakeSheet(sheet, date, take, checked) {
   let previous = null;
-  for (const day of entryDates().reverse()) {
-    if (day > date) continue;
+  // Date keys are ISO days. Skip older days without sorting or checking diary content.
+  const days = Object.keys(S.days);
+  for (let i = days.length - 1; i >= 0; i--) {
+    const day = days[i]; // usually newest first, but imports can arrive out of order
+    if (day > date || (previous && day < previous.day)) continue;
     for (const r of S.days[day].recs) {
       if (r.id === take.id || (r.song || null) !== take.song || !hasAudio(r)) continue;
-      if (!previous || (r.at || 0) >= (previous.r.at || 0)) previous = { r, day };
+      if (!previous || day > previous.day || (r.at || 0) >= (previous.r.at || 0)) previous = { r, day };
     }
-    if (previous) break;
   }
   const row = (label, r, day) => h('div', { role: 'group', 'aria-label': label },
     h('p', { class: 'lbl' }, label), RecRow(r, day, { label: fmtMD(day), noMore: true }));
-  const saved = openSheet({
-    title: '녹음을 저장했어요',
-    body: h('div', { class: 'rc-saved' },
-      row('바로 듣기', take, date),
-      previous ? row('이전 연습과 비교', previous.r, previous.day) : null,
-      checked ? h('p', { class: 'hint' }, '‘마지막 1회 녹음’도 체크했어요.') : null),
-    foot: h('button', { class: 'btn ink', onclick: () => closeSheet(saved) }, '연습으로 돌아가기')
-  });
+  // Keep the current dialog and focus return target. No second slide-in over the player.
+  const body = $('.sheet-body', sheet.sheet);
+  sheet.head.textContent = '녹음을 저장했어요';
+  sheet.sheet.setAttribute('aria-label', sheet.head.textContent);
+  body.replaceChildren(h('div', { class: 'rc-saved' },
+    row('바로 듣기', take, date),
+    previous ? row('이전 연습과 비교', previous.r, previous.day) : null,
+    checked ? h('p', { class: 'hint' }, '‘마지막 1회 녹음’도 체크했어요.') : null));
+  body.scrollTop = 0;
+  sheet.sheet.append(h('div', { class: 'sheet-foot' },
+    h('button', { class: 'btn ink', onclick: () => closeSheet(sheet) }, '연습으로 돌아가기')));
+  sheet.head.focus({ preventScroll: true });
   Player.sync();
 }
 
@@ -4211,10 +4217,16 @@ async function openRecorder(date) {
     status.textContent = '저장 전 확인';
     if (durSec < 1 && !notice.textContent) notice.textContent = '1초 미만의 짧은 녹음이에요.';
     const key = defaultSongKey(date);
-    const sTitle = songTitleFor(date, key);
-    const titleInp = h('input', { class: 'input', value: `${sTitle || '녹음'} ${nextTake(date, key)}`, maxlength: 60, 'aria-label': '녹음 이름' });
     const songSel = songSelect(date, key);
-    songSel.addEventListener('change', () => { const t = songTitleFor(date, songSel.value); titleInp.value = `${t || '녹음'} ${nextTake(date, songSel.value)}`; });
+    // The picker already resolved titles for songs outside today's practice.
+    const selectedTitle = () => songSel.value ? songSel.selectedOptions[0].textContent : '';
+    const titleInp = h('input', { class: 'input', maxlength: 60, 'aria-label': '녹음 이름' });
+    const nameTake = () => {
+      const title = selectedTitle();
+      titleInp.value = `${title || '녹음'} ${nextTake(date, songSel.value, title)}`;
+    };
+    nameTake();
+    songSel.addEventListener('change', nameTake);
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     let preview = null;
     try { previewUrl = URL.createObjectURL(blob); preview = h('audio', { controls: true, src: previewUrl, preload: 'metadata' }); preview.addEventListener('error', () => { preview.hidden = true; }); } catch (e2) { preview = null; }
@@ -4235,7 +4247,7 @@ async function openRecorder(date) {
         if (!take) {
           const info = await storeAudio(blob, 'recording.' + extFor(blob.type));
           const song = songSel.value || null;
-          take = { id: uid('r'), aud: info.aud, mime: info.mime, size: info.size, title: titleInp.value.trim() || '녹음', song, songTitle: songTitleFor(date, song), dur: Math.round(durSec * 10) / 10, fav: false, at: Date.now(), src: 'mic', marks: marks.slice() };
+          take = { id: uid('r'), aud: info.aud, mime: info.mime, size: info.size, title: titleInp.value.trim() || '녹음', song, songTitle: selectedTitle(), dur: Math.round(durSec * 10) / 10, fav: false, at: Date.now(), src: 'mic', marks: marks.slice() };
           ensureDay(date).recs.push(take);
           touch(date);
         }
@@ -4255,9 +4267,12 @@ async function openRecorder(date) {
       stage = 'saved';
       const last = date === todayStr() && S.settings.drills.some(x => x.id === 'rt_rec') && drillList(date).find(x => x.id === 'rt_rec');
       const checked = last && last.done < last.target;
-      closeSheet(sheet, true);
-      if (checked) bump(date, 'rt_rec', 1); else render();
-      savedTakeSheet(date, take, checked);
+      if (preview) preview.pause();
+      cleanup();
+      sheet.beforeClose = null;
+      sheet.onClose = checked ? null : softRender;
+      savedTakeSheet(sheet, date, take, checked);
+      if (checked) bump(date, 'rt_rec', 1);
     };
     acts.replaceChildren(h('div', { class: 'rc-review' }, preview, field('이름', titleInp), field('어떤 노래의 녹음인가요?', songSel)), saveBtn, discard);
     sheet.sheet.querySelector('.sheet-body').scrollTop = 0;
