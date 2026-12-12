@@ -1,0 +1,15 @@
+{"round":1,"group":"small","times":{"boot":443.1,"open":145.7,"start":29.7,"pause":33,"resume":23.2,"stop":82.9},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":1,"group":"large","times":{"boot":500.6,"open":71.6,"start":28.6,"pause":32.5,"resume":23.2,"stop":68.3},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":2,"group":"large","times":{"boot":406.4,"open":64.6,"start":30.4,"pause":33.9,"resume":21.5,"stop":97.5},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":2,"group":"small","times":{"boot":361.9,"open":64.4,"start":29.8,"pause":32,"resume":22.9,"stop":49.7},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":3,"group":"small","times":{"boot":376,"open":108.3,"start":20.5,"pause":33.3,"resume":23,"stop":49.3},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":3,"group":"large","times":{"boot":432.1,"open":72.9,"start":29.7,"pause":32.4,"resume":23.2,"stop":48.9},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":4,"group":"large","times":{"boot":369.6,"open":77.8,"start":30.3,"pause":32.6,"resume":22.9,"stop":49.1},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":4,"group":"small","times":{"boot":310.8,"open":83.1,"start":29.6,"pause":33,"resume":23.3,"stop":49.5},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":5,"group":"small","times":{"boot":522.8,"open":67.8,"start":29.9,"pause":32.5,"resume":23.2,"stop":48.9},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":5,"group":"large","times":{"boot":528.1,"open":69.4,"start":43,"pause":19.3,"resume":22.9,"stop":49.5},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":6,"group":"large","times":{"boot":218,"open":83,"start":29.8,"pause":31.8,"resume":23.1,"stop":49.6},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"round":6,"group":"small","times":{"boot":366.4,"open":72.5,"start":31.7,"pause":30.7,"resume":23,"stop":48.8},"reads":{"keys":1,"values":[],"bytes":{},"largest":0}}
+{"group":"small","medianAndMaxMs":{"boot":[371.2,522.8],"open":[77.8,145.7],"start":[29.75,31.7],"pause":[32.75,33.3],"resume":[23.1,23.3],"stop":[49.4,82.9]}}
+{"group":"large","medianAndMaxMs":{"boot":[419.25,528.1],"open":[72.25,83],"start":[30.05,43],"pause":[32.45,33.9],"resume":[23,23.2],"stop":[49.55,97.5]}}
+{"manual":{"io":{"keys":2,"values":["used"],"bytes":{"used.wav":33554476},"largest":1048576},"equalSHA256Chunks":33,"playing":true}}

@@ -1,5 +1,6 @@
 package com.songdiary.app;
 
+import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.res.Configuration;
@@ -9,20 +10,21 @@ import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.WindowManager;
+import androidx.activity.result.ActivityResult;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.File;
-import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** What www/native.js asks of Android beyond the standard plugins: keep the screen on, open the app's settings,
  *  and recordings shared to the app (copied into cache/incoming, then picked up with takeSharedFiles; the page
@@ -85,6 +87,67 @@ public class SongDiaryPlugin extends Plugin {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         getContext().startActivity(i);
         call.resolve();
+    }
+
+    private final AtomicBoolean backupOpen = new AtomicBoolean();
+
+    /** The system picker chooses the destination. The page cannot supply a URI or a filesystem path. */
+    @PluginMethod
+    public void saveBackup(PluginCall call) {
+        String name = call.getString("name", "");
+        if (!name.matches("[A-Za-z0-9가-힣_.() -]{1,90}\\.(zip|json)") || !backupOpen.compareAndSet(false, true)) {
+            call.reject("Cannot start backup");
+            return;
+        }
+        try {
+            File staged = BackupDocument.staged(getContext().getCacheDir(), call.getString("token"));
+            long size = call.getData().optLong("size", -1);
+            if (size <= 0 || !staged.isFile() || staged.length() != size) throw new IOException();
+            Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(name.endsWith(".zip") ? "application/zip" : "application/json")
+                .putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                .putExtra(Intent.EXTRA_TITLE, name);
+            startActivityForResult(call, picker, "backupCreated");
+        } catch (Exception e) {
+            backupOpen.set(false);
+            call.reject("Cannot prepare backup or open document picker");
+        }
+    }
+
+    @ActivityCallback
+    private void backupCreated(PluginCall call, ActivityResult result) {
+        if (call == null) { backupOpen.set(false); return; }
+        final File cache = getContext().getCacheDir();
+        final ContentResolver resolver = getContext().getContentResolver();
+        new Thread(() -> {
+            File staged = null;
+            try {
+                staged = BackupDocument.staged(cache, call.getString("token"));
+                boolean cancelled = result.getResultCode() == Activity.RESULT_CANCELED;
+                if (!cancelled) {
+                    Uri uri = result.getData() == null ? null : result.getData().getData();
+                    if (result.getResultCode() != Activity.RESULT_OK || uri == null ||
+                        !ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) throw new IOException();
+                    // CREATE_DOCUMENT normally returns a new document. Refuse a populated one.
+                    try (Cursor c = resolver.query(uri, new String[]{ OpenableColumns.SIZE }, null, null, null)) {
+                        if (c != null && c.moveToFirst() && !c.isNull(0) && c.getLong(0) > 0) throw new IOException();
+                    }
+                    try (OutputStream out = resolver.openOutputStream(uri, "w")) {
+                        BackupDocument.copy(staged, call.getData().optLong("size", -1), out);
+                    }
+                }
+                JSObject response = new JSObject();
+                response.put("cancelled", cancelled);
+                call.resolve(response);
+            } catch (Exception e) {
+                // Never delete the provider's document. A disconnected USB drive may contain a partial file.
+                call.reject("Backup write failed");
+            } finally {
+                if (staged != null) staged.delete();
+                backupOpen.set(false);
+            }
+        }, "backup-document").start();
     }
 
     /* the crash MainActivity wrote down last time (once), or nothing */
