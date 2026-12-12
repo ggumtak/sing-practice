@@ -150,7 +150,7 @@ const LS_TIMER = 'songdiary:v1:timer', LS_UI = 'songdiary:v1:ui';
 const SONG_STATUS = ['연습 중', '거의 완성', '완성', '쉬는 중'];
 const MAX_TAGS = 40;
 const THEMES = [['auto', '폰 설정 따라'], ['light', '밝게'], ['dark', '어둡게']];
-const { Store, makeZip, readZip, Files, App: Native, Net, safeName } = window.SD;
+const { Store, makeZip, Files, App: Native, Net, safeName } = window.SD;
 const SS = window.SongSearch;
 const SK = window.ScaleKit;
 const SCALE_LO = 36, SCALE_HI = 79; /* 0옥 도 … 3옥 솔: keys you can start a scale from (covers Soprano Ex 25 G5) */
@@ -496,7 +496,11 @@ async function storeAudio(blob, name) {
   if (kind === 'mp4' && !/mp4|m4a|aac|3gpp/.test(mime)) mime = 'audio/mp4';
   if (kind === 'webm') mime = 'audio/webm';
   const id = uid('a');
-  const b = new Blob([blob], { type: mime });
+  // File wrappers may still depend on a removable document. Only a picked
+  // or shared file needs a streamed copy. Leave the recorder's Blob path alone.
+  const owned = blob instanceof File ? await new Response(blob.stream()).blob() : blob;
+  if (owned.size !== blob.size) throw new Error('incomplete-audio');
+  const b = new Blob([owned], { type: mime });
   await Store.put('audio', id, { blob: b, mime, size: b.size, name: String(name || ''), at: Date.now() });
   AUD.add(id);
   return { aud: id, mime, size: b.size };
@@ -5737,10 +5741,10 @@ function StorageBlock() {
   const btn = h('button', { class: 'btn soft sm', hidden: true, style: 'margin-top:10px' }, '');
   (async () => {
     try {
-      const all = await Store.all('audio');
-      const bytes = all.reduce((a, [, v]) => a + ((v && v.size) || 0), 0);
-      const used = usedAudioIds();
-      const orphans = all.filter(([k]) => !used.has(k));
+      const all = await Store.keys('audio'), used = new Map();
+      for (const day of Object.values(S.days)) for (const r of day.recs) if (r.aud) used.set(r.aud, +r.size || 0);
+      const bytes = all.reduce((sum, k) => sum + (used.get(k) || 0), 0);
+      const orphans = all.filter(k => !used.has(k));
       let txt = `녹음 ${all.length - orphans.length}개, ${bytes ? fmtMB(bytes) : '0MB'}`;
       if (navigator.storage && navigator.storage.estimate) { try { const est = await navigator.storage.estimate(); if (est && est.quota) txt += ` (쓸 수 있는 공간 약 ${fmtMB(Math.max(0, est.quota - est.usage))})`; } catch (e) { /* ignore */ } }
       info.textContent = txt;
@@ -5761,7 +5765,51 @@ function StorageBlock() {
   })();
   return h('div', null, info, btn);
 }
-function backupJSON(extra) { return JSON.stringify({ app: 'songdiary', v: 2, exportedAt: new Date().toISOString(), settings: S.settings, days: S.days, ...(extra || {}) }); }
+// Serialize the portable schema explicitly. Unknown fields retained by normSettings for
+// sync, login data, reminder permission and device-local caches never enter a transfer.
+function pickFields(source, names) {
+  const out = {};
+  for (const k of names) if (ownKey(source, k)) out[k] = source[k];
+  return out;
+}
+function scalarFields(source, names) {
+  return pickFields(source, names.filter(k => source[k] === null || ['string','number','boolean'].includes(typeof source[k])));
+}
+function portableSettings(settings) {
+  const s = pickFields(normSettings(settings), ['v', 'title', 'drills', 'tags', 'sound', 'haptic', 'theme', 'reminder',
+    'autoBackup', 'songSearch', 'scale', 'routine', 'book', 'rounds', 'plan', 'songs', 'updatedAt']);
+  s.reminder = { h: s.reminder.h, m: s.reminder.m };
+  s.plan = pickFields(s.plan, ['level', 'at', 'focus']);
+  s.drills = s.drills.map(d => pickFields(d, ['id', 'name', 'target', 'timed', 'memo']));
+  s.songs = s.songs.map(m => {
+    const song = pickFields(m, ['k', 'artist', 'memo', 'status', 'cat']);
+    // External preview/art URLs can be temporary or signed. Keep catalog metadata only.
+    if (song.cat) { delete song.cat.art; delete song.cat.prev; }
+    if (m.ly) song.ly = window.LyricNote.norm(m.ly);
+    return song;
+  });
+  return s;
+}
+function portableDay(date, raw) {
+  const day = pickFields(normDay(date, raw), Object.keys(blankDay(date)));
+  day.songs = day.songs.map(s => scalarFields(s, ['id', 'title', 'artist', 'tone', 'note']));
+  for (const k of ['good', 'bad', 'fb']) day[k] = day[k].map(i =>
+    scalarFields(i, ['id', 'text', 'tag', 'pinned', 'resolved', 'at', 'from']));
+  // v2 edits change the row and its marks. The player and original both use aud.
+  day.recs = day.recs.map(r => {
+    const row = scalarFields(r, ['id', 'aud', 'mime', 'size', 'title', 'song', 'songTitle', 'dur', 'fav', 'at', 'src', 'note']);
+    if (Array.isArray(r.tags)) row.tags = r.tags.filter(t => typeof t === 'string');
+    if (Array.isArray(r.marks)) row.marks = r.marks.map(m => scalarFields(m, ['id', 't', 'text']));
+    return row;
+  });
+  return day;
+}
+function backupSnapshot() {
+  const days = {};
+  for (const date of entryDates()) days[date] = portableDay(date, S.days[date]);
+  return { app: 'songdiary', v: 2, exportedAt: new Date().toISOString(), settings: portableSettings(S.settings), days };
+}
+function backupJSON() { return JSON.stringify(backupSnapshot()); }
 function backupStamp() { const d = new Date(); return `${todayStr()}_${pad(d.getHours())}${pad(d.getMinutes())}`; }
 function lastBackupInfo() { const u = lsGet(LS_UI, {}); return u.lastFull ? `마지막 전체 백업: ${fmtMD(ymd(new Date(u.lastFull)))} ${fmtHM(u.lastFull)}` : '아직 전체 백업을 한 적이 없어요.'; }
 let exporting = false;
@@ -5773,43 +5821,32 @@ async function exportBackup(withAudio, how) {
 }
 async function exportBackupNow(withAudio, how) {
   await flushWrites();
-  let notHere = 0; /* recordings in the diary whose file is only on another phone */
-  const left = () => (notHere ? ` · 이 폰에 없는 녹음 ${notHere}개는 빠졌어요` : '');
+  if (S.saveErr) { toast('저장하지 못한 변경이 있어요. 저장한 뒤 백업해 주세요.'); return; }
   const t = toastProgress('백업 파일을 만드는 중…');
   try {
-    let blob, name;
-    if (withAudio) {
-      const files = [];
-      const audio = {};
-      const used = usedAudioIds();
-      const all = await Store.all('audio');
-      notHere = Array.from(used).filter(a => !AUD.has(a)).length;
-      for (const [k, v] of all) {
-        if (!used.has(k) || !v || !v.blob) continue;
-        const fn = `audio/${k}.${extFor(v.mime)}`;
-        audio[k] = { file: fn, mime: v.mime, size: v.size, name: v.name || '' };
-        files.push({ name: fn, data: v.blob });
-      }
-      files.unshift({ name: 'songdiary.json', data: backupJSON({ audio }) });
-      const total = files.reduce((a, f) => a + (f.data.size || f.data.length || 0), 0);
-      if (total > 3.9 * 1024 * 1024 * 1024) { t.done('녹음이 4GB를 넘어서 한 파일로 백업할 수 없어요. 오래된 녹음을 ‘폰에 저장’으로 옮긴 뒤 지우고 다시 해 주세요.'); return; }
-      blob = await makeZip(files, (i, n) => t.set(`백업 파일을 만드는 중… ${Math.round(i / n * 100)}%`));
-      name = `노래일기-전체백업-${backupStamp()}.zip`;
-    } else {
-      blob = new Blob([backupJSON()], { type: 'application/json' });
-      name = `노래일기-글백업-${backupStamp()}.json`;
-    }
+    const name = withAudio ? `소리일기-전체백업-v2-${backupStamp()}.zip` : `소리일기-글백업-v2-${backupStamp()}.json`;
+    const blob = withAudio
+      ? await (await import('./backup.js')).pack(backupSnapshot(), extFor, (i, n) => t.set(`백업 파일을 만드는 중… ${Math.round(i / n * 100)}%`))
+      : new Blob([backupJSON()], { type: 'application/json' });
+    if (!withAudio && blob.size > 32 * 1024 * 1024) throw new Error('zip-size');
     if (how === 'share') {
       t.set('보낼 준비를 하는 중…');
-      const r = await Files.share({ title: name, text: '노래일기 백업', files: [{ name, blob }] });
-      if (r === 'cancelled') { t.done('보내기 창을 닫았어요. 보냈다면 괜찮아요.'); return; }
-      t.done(notHere ? `보냈어요${left()}` : undefined);
+      const r = await Files.share({ title: name, text: '소리일기 백업', files: [{ name, blob }] });
+      if (r === 'cancelled') { t.done('보내기 창을 닫았어요.'); return; }
+      t.done();
     } else {
-      const where = await Files.saveToDocuments('백업', name, blob, p => t.set(`폰에 저장하는 중… ${Math.round(p * 100)}%`));
-      t.done((where ? `${where}에 저장했어요 (${fmtMB(blob.size)})` : `백업 파일을 저장했어요 (${fmtMB(blob.size)})`) + left());
+      const where = await Files.saveBackup(name, blob, p => t.set(`파일 준비 중… ${Math.round(p * 100)}%`));
+      if (where === 'cancelled') { t.done('백업 저장을 취소했어요.'); return; }
+      t.done(where ? `${where}에 저장했어요 (${fmtMB(blob.size)})` : `백업 파일 다운로드를 시작했어요 (${fmtMB(blob.size)})`);
     }
     if (withAudio) { const u = lsGet(LS_UI, {}); u.lastFull = Date.now(); lsSet(LS_UI, u); }
-  } catch (err) { console.error(err); t.done('백업 파일을 만들지 못했어요. 폰 저장 공간을 확인해 주세요.'); }
+  } catch (err) {
+    const reason = err?.message;
+    if (reason === 'missing-audio') t.done('이 기기에 없는 녹음이 있어 전체 백업을 만들지 않았어요. 원본이 있는 기기에서 백업해 주세요.');
+    else if (reason === 'backup-picker-unavailable') t.done('저장 위치 선택에는 새 설치 파일이 필요해요. 지금은 ‘백업 보내기’로 저장할 수 있어요.');
+    else if (reason === 'zip-size') t.done('백업 크기 제한을 넘었어요. 전체 파일은 4GB 미만, 기록은 32MB까지 가능해요.');
+    else t.done('백업을 완료하지 못했어요. 저장 공간과 연결을 확인하고 새 파일로 다시 저장해 주세요.');
+  }
 }
 /* A quiet daily copy of the written records in 문서/노래일기/자동백업 (keeps the latest 14) */
 async function autoBackup(force) {
@@ -5913,91 +5950,120 @@ function mergeSettings(cur, inc) {
   out.updatedAt = Date.now();
   return normSettings(out);
 }
+// Manual restore is additive. A new diary accepts portable preferences. On a
+// configured phone, only missing list entries are added; scalar choices stay local.
+function settingsForImport(raw, fresh) {
+  if (!raw) return null;
+  const inc = portableSettings(raw), local = S.settings;
+  if (fresh) return normSettings({ ...inc, reminder: { ...inc.reminder, on: local.reminder.on }, updatedAt: Date.now() });
+  const out = clone(local);
+  function append(target, incoming, key, limit = Infinity) {
+    const have = new Set(target.map(key));
+    for (const item of incoming) if (!have.has(key(item)) && target.length < limit) {
+      target.push(item); have.add(key(item));
+    }
+  }
+  append(out.tags, inc.tags, x => x, MAX_TAGS);
+  append(out.drills, inc.drills, d => d.id);
+  append(out.songs, inc.songs, s => s.k);
+  append(out.scale.custom, inc.scale.custom, c => c.id, 30);
+  if (canon(out) === canon(local)) return null;
+  out.updatedAt = Date.now();
+  return out;
+}
+
+async function prepareBackup(file, progress) {
+  const io = await import('./backup.js');
+  const doc = await io.unpack(file);
+  const { data, format } = doc;
+  await flushWrites();
+  if (S.saveErr || Sync.busy || Sync.audioBusy) throw new Error('stale-backup');
+  const revision = canon([S.days, S.settings]);
+  const fresh = !entryDates().length && !S.settings.updatedAt;
+  const plan = await io.reconcile(doc, S.days, fp, progress);
+  plan.days = [];
+  plan.settings = settingsForImport(data.settings, fresh);
+  let overlap = 0;
+  for (const [date, raw] of Object.entries(data.days)) {
+    const inc = portableDay(date, raw), cur = S.days[date];
+    if (!hasContent(inc)) continue;
+    if (hasContent(cur)) {
+      overlap++;
+      // mergeDay fills absent values and appends new IDs. Never replace an
+      // existing edit based on the clock of a different phone.
+      inc.updatedAt = 0;
+      inc.createdAt = cur.createdAt;
+    }
+    const day = mergeDay(cur, inc);
+    if (canon(day) !== canon(cur)) plan.days.push([date, day]);
+  }
+  const dates = Object.keys(data.days).sort();
+  const info = [
+    `${format} · ${dates.length}일치 기록 · 소리 파일 ${doc.entries.size}개`,
+    [dates.length > 1 ? dates[0] + ' ~ ' + dates[dates.length - 1] : dates[0], fmtMB(file.size)].filter(Boolean).join(' · '),
+    `추가할 녹음 ${plan.added}개 · 이미 있는 녹음 ${plan.duplicates}개`,
+    plan.conflicts ? `ID가 겹치는 녹음 ${plan.conflicts}개는 새 번호로 따로 보관해요.` : '',
+    plan.missing ? '글 백업에는 소리가 없어요. 재생하려면 전체 백업이 필요해요.' : '',
+    overlap ? `같은 날짜 ${overlap}일은 이 기기의 내용을 우선하고 없는 항목만 채워요.` : '',
+    plan.settings && fresh ? '일기와 연습 설정도 가져와요. 알림 권한은 이 기기에 남아요.'
+      : '이 기기의 설정과 기존 녹음은 그대로 둬요. 없는 태그·연습·곡만 추가해요.'
+  ].filter(Boolean);
+  return { plan, revision, info };
+}
+
 function importBackup() {
-  if (exporting) { toast('백업을 만드는 중이에요. 끝난 뒤에 불러와 주세요.'); return; }
+  if (exporting || S.importing) { toast('진행 중인 백업 작업이 끝난 뒤 다시 시도해 주세요.'); return; }
   const inp = $('#file-json');
   inp.value = '';
   inp.onchange = async () => {
     const f = inp.files && inp.files[0];
-    if (!f) return;
-    let data = null, zip = null, zipBase = '';
+    inp.value = '';
+    if (!f || exporting || S.importing) return;
+    const t = toastProgress('백업 파일을 확인하고 있어요…');
+    S.importing = true;
+    let preview;
     try {
-      const head = new Uint8Array(await f.slice(0, 4).arrayBuffer());
-      if (head[0] === 0x50 && head[1] === 0x4b) {
-        zip = await readZip(f);
-        let ent = zip.get('songdiary.json');
-        /* unzipped and zipped again with its folder: '노래일기-전체백업/songdiary.json' */
-        if (!ent) for (const [nm, v] of zip) if (/(^|\/)songdiary\.json$/.test(nm) && !nm.startsWith('__MACOSX/')) { ent = v; zipBase = nm.slice(0, -'songdiary.json'.length); break; }
-        if (ent) data = JSON.parse(await (await ent.read()).text());
-      } else data = JSON.parse(await f.text());
-    } catch (e) { data = null; }
-    if (!data || data.app !== 'songdiary' || !data.days || typeof data.days !== 'object') { toast('노래일기 백업 파일이 아니에요.'); return; }
-    const dates = Object.keys(data.days).filter(isDateKey);
-    const audioMap = data.audio || {};
-    const nAudio = zip ? Object.keys(audioMap).length : 0;
-    confirmSheet({ title: '백업을 불러올까요?', text: `${dates.length}일치 기록${nAudio ? `과 녹음 ${nAudio}개가` : '이'} 들어 있어요. 지금 기록은 지우지 않고 합쳐요. 같은 날짜는 더 나중에 고친 내용을 기준으로 합쳐요.`, ok: '불러오기', onOk: async () => {
-      if (exporting) { toast('백업을 만드는 중이에요. 끝난 뒤에 불러와 주세요.'); return; }
-      const t = toastProgress('불러오는 중…');
+      preview = await prepareBackup(f, (i, n) => t.set(`소리 파일 확인 중… ${i}/${n}`));
+      t.done();
+    } catch (e) {
+      t.done(e?.message === 'stale-backup' ? '저장이나 동기화가 끝난 뒤 파일을 다시 열어 주세요.' : '백업 파일을 확인해 주세요. 형식이 다르거나 파일이 손상됐어요.');
+      return;
+    } finally { S.importing = false; }
+    const { plan, revision, info } = preview;
+    let sheet;
+    const cancel = h('button', { class: 'btn soft', 'data-autofocus': '', onclick: () => closeSheet(sheet, true) }, '취소');
+    const apply = h('button', { class: 'btn ink', onclick: async () => {
+      if (S.importing || exporting) return;
       S.importing = true;
+      apply.disabled = cancel.disabled = true;
+      const status = toastProgress('기록과 녹음을 저장하는 중…');
       try {
-        let n = 0, na = 0, left = 0, full = false, noSound = 0;
-        const fresh = !entryDates().length;
-        const recHome = new Map();
-        for (const d in S.days) S.days[d].recs.forEach(r => recHome.set(r.id, d));
-        for (const d of dates) {
-          const inc = normDay(d, clone(data.days[d]));
-          /* a recording moved to another date here already — keep only that copy */
-          inc.recs = inc.recs.filter(r => !recHome.has(r.id) || recHome.get(r.id) === d);
-          /* a recording whose sound is neither on this phone nor in this file would be an unplayable row
-             (e.g. one deleted after a text-only backup was made) — a full backup brings it back with its sound */
-          const before = inc.recs.length;
-          if (S.days[d] && hasContent(S.days[d])) inc.recs = inc.recs.filter(r => recHome.has(r.id) || !r.aud || AUD.has(r.aud) || (zip && audioMap[r.aud]));
-          noSound += before - inc.recs.length;
-          if (!hasContent(inc)) continue;
-          const cur = S.days[d];
-          const merged = mergeDay(cur, inc);
-          if (merged !== cur && (!cur || JSON.stringify(merged) !== JSON.stringify(cur))) { S.days[d] = normDay(d, merged); S.days[d].updatedAt = Math.max(S.days[d].updatedAt || 0, (cur && cur.updatedAt) || 0); queueWrite(d, 100); n++; }
-        }
-        if (data.settings && typeof data.settings === 'object') {
-          const incS = normSettings(data.settings);
-          /* a brand-new diary takes the backup's settings as they are (title, drills, tags …) */
-          S.settings = fresh ? normSettings({ ...incS, reminder: S.settings.reminder, updatedAt: Date.now() }) : mergeSettings(S.settings, incS);
-          queueWrite('@s', 100); applyTheme();
-          const Rm = S.settings.reminder;
-          if (Rm.on) Native.ensureReminder(Rm.h, Rm.m, REMIND_TEXT).then(r => { if (r === 'denied') toast('알림 권한이 꺼져 있어서 연습 알림이 오지 않아요', { action: '설정 열기', onAction: () => Native.openAppSettings() }); }).catch(() => {});
-        }
         await flushWrites();
-        /* recordings after the text, so the diary is back even if the phone runs out of space */
-        if (zip && nAudio) {
-          const have = new Set(await Store.keys('audio'));
-          const keys = Object.keys(audioMap).filter(k => !have.has(k));
-          for (let i = 0; i < keys.length; i++) {
-            const k = keys[i], meta = audioMap[k] || {};
-            const ent = zip.get(zipBase + meta.file) || zip.get(meta.file);
-            if (!ent) continue;
-            t.set(`녹음 불러오는 중… ${i + 1}/${keys.length}`);
-            try {
-              const raw = await ent.read();
-              const blob = new Blob([raw], { type: meta.mime || 'audio/mpeg' });
-              await Store.put('audio', k, { blob, mime: meta.mime || blob.type, size: blob.size, name: meta.name || '', at: Date.now() });
-              AUD.add(k);
-              /* brought back from a backup: sent to the server again (another phone may have removed it there) */
-              if (Sync.st) { delete Sync.st.up[k]; delete Sync.st.gone[k]; Sync.save(); }
-              na++;
-            } catch (err) {
-              console.error(err);
-              if (err && err.name === 'QuotaExceededError') { full = true; left = keys.length - i; break; }
-            }
-          }
+        if (S.saveErr || Sync.busy || Sync.audioBusy || revision !== canon([S.days, S.settings])) throw new Error('stale-backup');
+        await Store.commitBackup(plan, (store, key, old) => store === 'meta'
+          ? canon(normSettings(old)) === canon(S.settings)
+          : old ? canon(normDay(key, old)) === canon(S.days[key]) : !hasContent(S.days[key]));
+        // The UI, availability and sync bookkeeping follow the transaction's commit.
+        for (const [date, day] of plan.days) S.days[date] = day;
+        if (plan.settings) { S.settings = plan.settings; applyTheme(); }
+        for (const [key] of plan.audio) {
+          AUD.add(key);
+          if (Sync.st) { delete Sync.st.up[key]; delete Sync.st.gone[key]; delete Sync.st.miss[key]; }
         }
+        if (Sync.st && plan.audio.length) Sync.save();
         while (Sheets.length) closeSheet(null, true);
         render();
-        const what = !n && !na ? '새로 불러올 기록이 없었어요' : na ? `${n ? `${n}일치 기록과 ` : ''}녹음 ${na}개를 불러왔어요` : `${n}일치 기록을 불러왔어요`;
-        const main = full ? `${what}. 폰 공간이 부족해서 녹음 ${left}개는 못 넣었어요. 공간을 비우고 같은 파일을 다시 불러오면 이어서 넣어요.` : what;
-        t.done(noSound ? `${main.replace(/\.?$/, '.')} 소리 파일이 없는 녹음 ${noSound}개는 빼고 넣었어요.` : main);
-      } catch (err) { console.error(err); t.done(err && err.name === 'QuotaExceededError' ? '폰 저장 공간이 부족해서 다 불러오지 못했어요. 공간을 비운 뒤 다시 불러와 주세요.' : '불러오다가 문제가 생겼어요. 파일을 확인해 주세요.'); }
-      finally { S.importing = false; }
-    } });
+        status.done(plan.days.length || plan.audio.length || plan.settings
+          ? `기록 ${plan.days.length}일 · 소리 파일 ${plan.audio.length}개를 불러왔어요.` : '이미 있는 백업이에요. 변경한 내용이 없어요.');
+      } catch (e) {
+        closeSheet(sheet, true);
+        status.done(e?.name === 'QuotaExceededError' ? '저장 공간이 부족해요. 공간을 확보하고 같은 백업을 다시 선택해 주세요.'
+          : e?.message === 'stale-backup' ? '저장된 기록이 바뀌었어요. 다시 열고 백업을 선택해 주세요.'
+          : '불러오지 못했어요. 같은 백업 파일을 다시 선택해 주세요.');
+      } finally { S.importing = false; }
+    } }, '불러오기');
+    sheet = openSheet({ title: '백업 미리보기', body: h('div', null, info.map(line => h('p', { class: 'hint mt' }, line))),
+      foot: [cancel, apply], beforeClose: () => !S.importing });
   };
   inp.click();
 }
@@ -6039,7 +6105,9 @@ function ReminderBlock() {
 function openSettings() {
   if (S.mode !== 'ready') return;
   const titleInp = h('input', { class: 'input', value: S.settings.title, maxlength: 30, 'aria-label': '일기 이름' });
-  titleInp.addEventListener('input', debounce(() => { S.settings.title = titleInp.value.trim() || defaultSettings().title; touchSettings(); $('#tb-subtitle').textContent = S.settings.title; $('#tb-subtitle').hidden = S.settings.title === '나의 소리일기'; document.title = `${S.settings.title} · 소리일기`; }, 400));
+  const saveName = debounce(() => { S.settings.title = titleInp.value.trim() || defaultSettings().title; touchSettings(); $('#tb-subtitle').textContent = S.settings.title; $('#tb-subtitle').hidden = S.settings.title === '나의 소리일기'; document.title = `${S.settings.title} · 소리일기`; }, 400);
+  titleInp.addEventListener('input', saveName);
+  titleInp.addEventListener('change', saveName.flush);
   const themeSeg = h('div', { class: 'seg' });
   const drawTheme = () => themeSeg.replaceChildren(...THEMES.map(([k, l]) => segBtn(l, S.settings.theme === k, () => { S.settings.theme = k; touchSettings(); applyTheme(); drawTheme(); })));
   drawTheme();
@@ -6065,7 +6133,8 @@ function openSettings() {
           h('button', { class: 'btn soft sm', onclick: () => exportBackup(true, 'share') }, icon('share', 17), '백업 보내기'),
           h('button', { class: 'btn soft sm', onclick: () => exportBackup(false, 'save') }, '글만 백업'),
           h('button', { class: 'btn soft sm', onclick: importBackup }, icon('upload', 17), '백업 불러오기')),
-        Native.isNative ? h('p', { class: 'hint', style: 'margin-top:8px' }, '저장 위치: 내 파일 > 내장 저장공간 > Documents > 노래일기 > 백업. ‘백업 보내기’로 구글 드라이브나 카카오톡 나에게 보내 두면 더 안전해요.') : null,
+        h('p', { class: 'hint', style: 'margin-top:8px' }, '전체 백업은 ZIP v2 파일 하나에 기록·녹음·연습 설정을 담아요. 글만 백업(JSON v2)에는 소리가 없어요. 설치 APK와 로그인 정보는 포함하지 않아요.'),
+        h('p', { class: 'hint' }, '새 기기에서 앱을 설치한 뒤 ‘백업 불러오기’로 파일을 선택하세요. ' + (Native.isNative ? '시스템 파일 선택기에서 접근이 허용된 폴더나 USB를 선택하세요. ' : '') + '백업은 암호화되지 않으니 안전한 곳에 보관하세요.'),
         Native.isNative ? ToggleRow('매일 자동 백업 (글만)', S.settings.autoBackup, v => { S.settings.autoBackup = v; touchSettings(); if (v) autoBackup(true); }, '앱을 닫을 때 모든 글 기록을 Documents > 노래일기 > 자동백업에 저장해요. 하루 한 파일씩 최근 14개를 남기고, 녹음은 빠져요.', 'save') : null),
       h('div', { class: 'set-block' }, h('div', { class: 'set-h' }, h('h4', null, '저장 공간')), StorageBlock()),
       h('div', { class: 'set-block' }, h('div', { class: 'set-h' }, h('h4', null, '앱 정보')), UpdateRow(), h('p', { class: 'hint', style: 'margin-top:8px' }, '피아노 소리: 야마하 C5 그랜드 · 48 kHz / 16-bit 스테레오 무손실. Salamander Grand Piano V3, Alexander Holm, CC BY 3.0. 연습: Seth Riggs, Singing for the Stars.'), h('p', { class: 'hint', style: 'margin-top:8px' }, '이전 노래일기(웹)에서 ‘백업 파일 저장’으로 받은 파일도 ‘백업 불러오기’로 옮길 수 있어요. 그때 녹음은 파일이 옮겨지지 않아서 ‘보내기’로 받은 파일을 따로 불러와야 해요.'))),
@@ -6347,6 +6416,7 @@ const Sync = {
   /* pull what changed on other phones, then send what changed here */
   async run(force) {
     if (!this.on() || S.mode !== 'ready') return;
+    if (S.importing) { this.schedule(8000); return; }
     if (this.busy) { this.again = true; return; }
     /* a sheet may be holding one of the days: bring in other phones' changes once it is closed
        (a day being typed into on 오늘 is kept aside by applyDay instead) */

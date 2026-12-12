@@ -84,6 +84,39 @@ const Store = {
       return done(t);
     });
   },
+  // No awaits inside the write transaction. An interrupted import cannot publish
+  // the day before its audio. add() also guards against another tab claiming a key.
+  async commitBackup({ days, settings, audio, reuse }, unchanged) {
+    const db = await openDB();
+    const tx = db.transaction(['days', 'meta', 'audio'], 'readwrite', { durability: 'strict' });
+    let failure;
+    const finished = new Promise((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(failure || tx.error || new Error('abort'));
+    });
+    const abort = err => { if (!failure) { failure = err; tx.abort(); } };
+    const replace = (name, key, value) => {
+      const store = tx.objectStore(name);
+      const read = store.get(key);
+      read.onsuccess = () => {
+        try {
+          if (!unchanged(name, key, read.result)) throw new Error('stale-backup');
+          store.put(value, key);
+        } catch (e) { abort(e); }
+      };
+    };
+    try {
+      const sounds = tx.objectStore('audio');
+      for (const key of reuse) {
+        const req = sounds.getKey(key);
+        req.onsuccess = () => { if (req.result === undefined) abort(new Error('stale-backup')); };
+      }
+      for (const [key, value] of audio) sounds.add(value, key);
+      if (settings) replace('meta', 'settings', settings);
+      for (const [date, day] of days) replace('days', date, day);
+    } catch (e) { abort(e); }
+    await finished;
+  },
   del(store, key) { return this.write(store, [[key, undefined]]); },
   clear(store) { return withDB(db => { const t = db.transaction(store, 'readwrite'); t.objectStore(store).clear(); return done(t); }); }
 };
@@ -91,22 +124,50 @@ const Store = {
 /* ================= zip (store; reads deflate too) ================= */
 const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
 function crc32(bytes, crc = 0) { crc = ~crc >>> 0; for (let i = 0; i < bytes.length; i++) crc = CRC_T[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8); return ~crc >>> 0; }
-const te = new TextEncoder(), td = new TextDecoder();
+const te = new TextEncoder(), td = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const CHUNK = 1024 * 1024;
+async function blobCrc(blob) {
+  let crc = 0;
+  for (let p = 0; p < blob.size; p += CHUNK) {
+    crc = crc32(new Uint8Array(await blob.slice(p, p + CHUNK).arrayBuffer()), crc);
+  }
+  return crc;
+}
+/* CRC detects damaged archives. For an ID collision, compare the actual bytes. */
+async function sameBlob(a, b) {
+  if (a.size !== b.size) return false;
+  for (let p = 0; p < a.size; p += CHUNK) {
+    const x = new Uint8Array(await a.slice(p, p + CHUNK).arrayBuffer());
+    const y = new Uint8Array(await b.slice(p, p + CHUNK).arrayBuffer());
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+  }
+  return true;
+}
+/* Single-volume ZIP32 only. Bound allocations before reading the directory or inflating entries. */
+const ZIP_LIMIT = 0xffffffff, DIRECTORY_LIMIT = 16 * CHUNK;
+function checkEntry(name, size) {
+  if (!name || /[\\:\x00-\x1f]/.test(name) || name.replace(/\/$/, '').split('/').some(p => !p || p === '.' || p === '..')) throw new Error('zip-path');
+  if (size > (/(^|\/)songdiary\.json$/.test(name) ? 32 : 300) * CHUNK) throw new Error('zip-size');
+}
 function dosTime(d) { return { time: (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), date: ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate() }; }
 /* files: [{ name, data: Blob|Uint8Array|string }], onProgress(i, n) */
 async function makeZip(files, onProgress) {
-  const parts = [], central = [];
-  let offset = 0;
+  if (files.length >= 0xffff) throw new Error('zip-size');
+  const parts = [], central = [], names = new Set();
+  let offset = 0, cdSize = 0;
   const { time, date } = dosTime(new Date());
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     let blob = f.data;
     if (typeof blob === 'string') blob = new Blob([te.encode(blob)]);
     else if (blob instanceof Uint8Array) blob = new Blob([blob]);
-    let crc = 0;
-    const CH = 4 * 1024 * 1024;
-    for (let p = 0; p < blob.size; p += CH) crc = crc32(new Uint8Array(await blob.slice(p, p + CH).arrayBuffer()), crc);
+    checkEntry(f.name, blob.size);
+    if (names.has(f.name)) throw new Error('zip-duplicate');
+    names.add(f.name);
     const name = te.encode(f.name);
+    cdSize += 46 + name.length;
+    if (name.length > 0xffff || cdSize > DIRECTORY_LIMIT || offset + 30 + name.length + blob.size + cdSize + 22 >= ZIP_LIMIT) throw new Error('zip-size');
+    const crc = await blobCrc(blob);
     const lh = new DataView(new ArrayBuffer(30));
     lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true); lh.setUint16(8, 0, true);
     lh.setUint16(10, time, true); lh.setUint16(12, date, true); lh.setUint32(14, crc, true);
@@ -121,41 +182,93 @@ async function makeZip(files, onProgress) {
     offset += 30 + name.length + blob.size;
     if (onProgress) onProgress(i + 1, files.length);
   }
-  const cdSize = central.reduce((a, p) => a + (p.byteLength || p.length), 0);
   const end = new DataView(new ArrayBuffer(22));
   end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
   end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
   return new Blob([...parts, ...central, end.buffer], { type: 'application/zip' });
 }
-/* returns Map name -> { size, read(): Promise<Blob> } */
+/* Verify the local header and payload only when the caller requests this entry. */
+async function readEntry(file, entry) {
+  const { name, size, crc, nlen, flags, method, csize, loff, end } = entry;
+  const lh = new DataView(await file.slice(loff, loff + 30 + nlen).arrayBuffer());
+  if (lh.getUint32(0, true) !== 0x04034b50 || lh.getUint16(6, true) !== flags ||
+      lh.getUint16(8, true) !== method || lh.getUint16(26, true) !== nlen ||
+      td.decode(new Uint8Array(lh.buffer, 30)) !== name) throw new Error('zip-header');
+  const start = loff + 30 + nlen + lh.getUint16(28, true);
+  if (start + csize > end) throw new Error('zip-overlap');
+  // Writers using a data descriptor put the CRC and sizes after the data instead.
+  const matches = (v, i) => v.getUint32(i, true) === crc && v.getUint32(i + 4, true) === csize && v.getUint32(i + 8, true) === size;
+  if (flags & 8) {
+    const off = start + csize;
+    const desc = new DataView(await file.slice(off, Math.min(end, off + 16)).arrayBuffer());
+    if (desc.byteLength < 12 || !(matches(desc, 0) ||
+        (desc.byteLength === 16 && desc.getUint32(0, true) === 0x08074b50 && matches(desc, 4)))) throw new Error('zip-descriptor');
+  } else if (!matches(lh, 14)) throw new Error('zip-header');
+  const raw = file.slice(start, start + csize);
+  // A File.slice() stored directly in IndexedDB can still reference the
+  // selected document. Stream even uncompressed entries into an independent
+  // Blob, so removing the USB drive cannot invalidate the recording later.
+  let input = raw.stream();
+  if (method === 8) {
+    // Bound each inflate call before checking the actual expanded size.
+    input = input.pipeThrough(new TransformStream({
+      transform(bytes, controller) {
+        for (let p = 0; p < bytes.length; p += 8192) controller.enqueue(bytes.subarray(p, p + 8192));
+      }
+    })).pipeThrough(new DecompressionStream('deflate-raw'));
+  }
+  let length = 0, actual = 0;
+  const checked = input.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      length += chunk.byteLength;
+      if (length > size) throw new Error('zip-size');
+      actual = crc32(chunk, actual);
+      controller.enqueue(chunk);
+    }
+  }));
+  const blob = await new Response(checked).blob();
+  if (blob.size !== size || actual !== crc) throw new Error('zip-crc');
+  return blob;
+}
+/* returns Map name -> { size, crc, read(): Promise<Blob> } */
 async function readZip(file) {
+  if (file.size >= ZIP_LIMIT) throw new Error('zip-size');
   const tailLen = Math.min(file.size, 65557);
-  const tail = new Uint8Array(await file.slice(file.size - tailLen).arrayBuffer());
+  const tail = new DataView(await file.slice(file.size - tailLen).arrayBuffer());
   let e = -1;
-  for (let i = tail.length - 22; i >= 0; i--) if (tail[i] === 0x50 && tail[i + 1] === 0x4b && tail[i + 2] === 0x05 && tail[i + 3] === 0x06) { e = i; break; }
+  for (let i = tailLen - 22; i >= 0; i--) {
+    if (tail.getUint32(i, true) === 0x06054b50 && i + 22 + tail.getUint16(i + 20, true) === tailLen) { e = i; break; }
+  }
   if (e < 0) throw new Error('notzip');
   const ev = new DataView(tail.buffer, e);
   const count = ev.getUint16(10, true), cdSize = ev.getUint32(12, true), cdOff = ev.getUint32(16, true);
+  if (ev.getUint32(4, true) || ev.getUint16(8, true) !== count || count === 0xffff ||
+      cdSize > DIRECTORY_LIMIT || cdOff + cdSize !== file.size - tailLen + e) throw new Error('zip-directory');
   const cd = new DataView(await file.slice(cdOff, cdOff + cdSize).arrayBuffer());
-  const out = new Map();
-  let p = 0;
+  const out = new Map(), entries = [];
+  let p = 0, total = 0;
   for (let n = 0; n < count; n++) {
-    if (cd.getUint32(p, true) !== 0x02014b50) break;
-    const method = cd.getUint16(p + 10, true), csize = cd.getUint32(p + 20, true), usize = cd.getUint32(p + 24, true);
+    if (p + 46 > cdSize || cd.getUint32(p, true) !== 0x02014b50 || cd.getUint16(p + 34, true)) throw new Error('zip-directory');
+    const flags = cd.getUint16(p + 8, true), method = cd.getUint16(p + 10, true), crc = cd.getUint32(p + 16, true);
+    const csize = cd.getUint32(p + 20, true), size = cd.getUint32(p + 24, true);
     const nlen = cd.getUint16(p + 28, true), xlen = cd.getUint16(p + 30, true), clen = cd.getUint16(p + 32, true), loff = cd.getUint32(p + 42, true);
+    if ((flags & ~0x080e) || (method !== 0 && method !== 8) || (!method && csize !== size)) throw new Error('zip-method');
     const name = td.decode(new Uint8Array(cd.buffer, p + 46, nlen));
+    checkEntry(name, size);
+    if (out.has(name)) throw new Error('zip-duplicate');
+    total += size;
+    if (total >= ZIP_LIMIT) throw new Error('zip-size');
     p += 46 + nlen + xlen + clen;
-    out.set(name, {
-      size: usize,
-      async read() {
-        const lh = new DataView(await file.slice(loff, loff + 30).arrayBuffer());
-        const start = loff + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
-        const raw = file.slice(start, start + csize);
-        if (method === 0) return raw;
-        if (method === 8 && typeof DecompressionStream === 'function') return new Response(raw.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
-        throw new Error('method');
-      }
-    });
+    const entry = { name, size, crc, nlen, flags, method, csize, loff };
+    entries.push(entry);
+    out.set(name, { size, crc, read: () => readEntry(file, entry) });
+  }
+  if (p !== cdSize) throw new Error('zip-directory');
+  entries.sort((a, b) => a.loff - b.loff);
+  for (let i = 0; i < count; i++) {
+    const entry = entries[i];
+    entry.end = i + 1 < count ? entries[i + 1].loff : cdOff;
+    if (entry.loff + 30 + entry.nlen + entry.csize > entry.end) throw new Error('zip-overlap');
   }
   return out;
 }
@@ -205,10 +318,39 @@ const Files = {
       const fl = (files || []).map(f => new File([f.blob], safeName(f.name), { type: f.blob.type || 'application/octet-stream' }));
       const data = { title, text };
       if (fl.length && navigator.canShare && navigator.canShare({ files: fl })) data.files = fl;
-      try { await navigator.share(data); return true; } catch (e) { if (e && e.name === 'AbortError') return 'cancelled'; }
+      if (!fl.length || data.files) {
+        try { await navigator.share(data); return true; } catch (e) { if (e && e.name === 'AbortError') return 'cancelled'; }
+      }
     }
     for (const f of files || []) this.download(f.name, f.blob);
     return false;
+  },
+  /* Manual backups use a one-document picker. Older APKs can still share the backup. */
+  async saveBackup(name, blob, onProgress) {
+    if (!isNative) { this.download(name, blob); return null; }
+    const P = plug('SongDiary'), FS = plug('Filesystem');
+    if (!P || typeof P.saveBackup !== 'function' || !FS) throw new Error('backup-picker-unavailable');
+    const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+    const dir = 'backup-transfer', path = dir + '/' + token;
+    // A killed WebView can leave a private staged file. Only inspect our own cache on manual export.
+    try {
+      const { files } = await FS.readdir({ directory: 'CACHE', path: dir });
+      for (const f of files || []) {
+        if (f.type === 'file' && /^[0-9a-f]{32}(?:\.part)?$/.test(f.name) && +f.mtime < Date.now() - 86400000) {
+          await FS.deleteFile({ directory: 'CACHE', path: dir + '/' + f.name });
+        }
+      }
+    } catch (e) { /* no cache yet */ }
+    try {
+      await writeBlob(path, 'CACHE', blob, onProgress);
+      const r = await P.saveBackup({ token, size: blob.size, name: safeName(name) });
+      return r.cancelled ? 'cancelled' : '선택한 위치';
+    } catch (e) {
+      if (e && e.code === 'UNIMPLEMENTED') throw new Error('backup-picker-unavailable');
+      throw e;
+    } finally {
+      try { await FS.deleteFile({ path, directory: 'CACHE' }); } catch (e) { /* native copy already cleaned */ }
+    }
   },
   /* Saves into the phone's 문서(Documents)/노래일기 folder — kept even if the app is removed */
   async saveToDocuments(sub, name, blob, onProgress) {
@@ -378,5 +520,5 @@ const App = {
   }
 };
 
-window.SD = { Store, makeZip, readZip, Files, App, Net, safeName };
+window.SD = { Store, makeZip, readZip, sameBlob, blobCrc, Files, App, Net, safeName };
 })();
