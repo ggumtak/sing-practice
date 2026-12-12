@@ -421,6 +421,7 @@ async function main() {
   await empty.getByRole('button', { name: '첫 일기 쓰기' }).click();
   await visible(empty, '#ta-memo');
   check(true, 'empty diary offers a working write action');
+  await require('./recorder-check.cjs')(browser, url, screenshots);
   check(errors.length === 0, 'no page errors or missing local assets: ' + errors.join('; '));
   console.log(`\n${checks} checks passed. Screenshots: ${screenshots}`);
 }

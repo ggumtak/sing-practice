@@ -378,7 +378,8 @@ async function writeQueued() {
   } catch (err) {
     keys.forEach(k => WQ.keys.add(k));
     S.saveErr = (err && err.name) || 'error';
-    if (Date.now() - WQ.warned > 15000) {
+    // The recorder reports this failure inline. A toast would cover playback after a quick retry.
+    if (Date.now() - WQ.warned > 15000 && !document.querySelector('.recorder[aria-busy="true"]')) {
       WQ.warned = Date.now();
       toast(S.saveErr === 'QuotaExceededError' ? '폰 저장 공간이 부족해서 저장하지 못했어요. 공간을 비우면 다시 저장해요.' : '저장하지 못했어요. 잠시 뒤에 다시 시도해요.');
     }
@@ -527,7 +528,7 @@ async function audioBlob(r, progress) {
   return null;
 }
 function assetErrMsg(err) {
-  const c = err && (err.code || err.name);
+  const c = err && (typeof err.code === 'string' ? err.code : err.name);
   return ({
     too_large: '300MB보다 큰 파일은 넣을 수 없어요. 녹음을 나눠서 넣어 주세요.',
     empty: '빈 파일이에요. 다른 파일을 골라 주세요.',
@@ -989,11 +990,12 @@ function guardUnsaved(isDirty, close) {
   confirmSheet({ title: '저장하지 않은 내용이 있어요', text: '적은 내용을 버리고 닫을까요?', ok: '버리고 닫기', danger: true, onOk: close });
   return false;
 }
-function confirmSheet({ title, text, ok, danger, onOk }) {
+function confirmSheet({ title, text, ok, danger, onOk, returnFocus }) {
   let s = null;
   const yes = h('button', { class: 'btn ' + (danger ? 'redb' : 'ink'), onclick: () => { closeSheet(s, true); onOk(); } }, ok || '확인');
   const no = h('button', { class: 'btn soft', 'data-autofocus': '', onclick: () => closeSheet(s, true) }, '취소');
   s = openSheet({ title, body: h('p', { class: 'confirm-text' }, text || ''), foot: [no, yes] });
+  if (returnFocus) s.prevFocus = returnFocus;
 }
 function field(label, control, hint) {
   return h('div', { class: 'field' }, h('span', { class: 'lbl' }, label), control, hint ? h('span', { class: 'hint' }, hint) : null);
@@ -1507,7 +1509,22 @@ function songSelect(date, current) {
     e.songs.forEach(s => { const k = normKey(s.title); todayKeys.add(k); g.append(h('option', { value: k }, s.title)); });
     sel.append(g);
   }
-  const others = Array.from(songLib().values()).filter(L => !todayKeys.has(L.key)).sort((a, b) => b.last.localeCompare(a.last));
+  // Match songLib's title and date precedence without allocating its notes and take history.
+  const choices = new Map();
+  for (const day of Object.keys(S.days).sort()) {
+    const entry = S.days[day];
+    for (const song of entry.songs) {
+      const key = normKey(song.title);
+      if (key && !todayKeys.has(key)) choices.set(key, { key, title: song.title, last: day });
+    }
+    for (const r of entry.recs) {
+      if (!r.song || todayKeys.has(r.song)) continue;
+      const choice = choices.get(r.song);
+      if (choice) choice.last = day;
+      else choices.set(r.song, { key: r.song, title: r.songTitle || r.song, last: day });
+    }
+  }
+  const others = Array.from(choices.values()).sort((a, b) => b.last.localeCompare(a.last));
   if (others.length) { const g = h('optgroup', { label: '다른 노래' }); others.forEach(L => g.append(h('option', { value: L.key }, L.title))); sel.append(g); }
   sel.value = current || '';
   return sel;
@@ -3778,7 +3795,7 @@ function openRecDetail(date, id) {
       h('div', { class: 'btn-row' },
         r.aud ? h('button', { class: 'btn soft', onclick: () => shareRec(curDate, live()) }, icon('share', 18), '보내기') : null,
         r.aud && Native.isNative ? h('button', { class: 'btn soft', onclick: () => saveRecToPhone(curDate, live()) }, icon('down', 18), '폰에 저장') : null,
-        h('button', { class: 'btn ghost danger', onclick: () => { closeSheet(s, true); confirmDeleteRec(curDate, id); } }, icon('trash', 18), '삭제'))),
+        h('button', { class: 'btn ghost danger', onclick: () => { closeSheet(s, true); confirmDeleteRec(curDate, id, s.prevFocus); } }, icon('trash', 18), '삭제'))),
     onClose: () => {
       document.removeEventListener('player-tick', onTick);
       savers.forEach(f => f.flush());
@@ -3795,10 +3812,10 @@ function openRecDetail(date, id) {
   };
   document.addEventListener('player-tick', onTick);
 }
-function confirmDeleteRec(date, id) {
+function confirmDeleteRec(date, id, returnFocus) {
   const r = findRec(date, id);
   if (!r) return;
-  confirmSheet({ title: '이 녹음을 지울까요?', text: `‘${r.title || '녹음'}’을(를) 지우면 되돌릴 수 없어요. 필요하면 먼저 ‘보내기’나 ‘폰에 저장’으로 파일을 남겨 두세요.`, ok: '지우기', danger: true, onOk: async () => {
+  confirmSheet({ returnFocus, title: '이 녹음을 지울까요?', text: `‘${r.title || '녹음'}’을(를) 지우면 되돌릴 수 없어요. 필요하면 먼저 ‘보내기’나 ‘폰에 저장’으로 파일을 남겨 두세요.`, ok: '지우기', danger: true, onOk: async () => {
     Player.release(id, r.aud);
     const e = S.days[date];
     if (!e) return;
@@ -3912,10 +3929,10 @@ async function openImport(date, files, src) {
   });
 }
 /* next take number for a song on a day: one more than the highest so far ('밤양갱 3' after 1 and 3) */
-function nextTake(date, key) {
+function nextTake(date, key, title = songTitleFor(date, key)) {
   const e = S.days[date];
   const same = e ? e.recs.filter(x => (x.song || '') === (key || '')) : [];
-  const base = `${songTitleFor(date, key) || '녹음'} `;
+  const base = `${title || '녹음'} `;
   const nums = same.map(x => { const t = x.title || ''; return t.startsWith(base) && /^\d{1,3}$/.test(t.slice(base.length)) ? +t.slice(base.length) : 0; });
   return Math.max(0, ...nums, same.length) + 1;
 }
@@ -3926,7 +3943,9 @@ function dropDraft() { Store.del('meta', 'recDraft').catch(() => {}); }
    (offered again later: a take twice is better than none) */
 async function dropDraftWhenSaved(date) {
   await flushWrites();
-  if (!S.saveErr && !WQ.keys.has(date)) dropDraft();
+  if (S.saveErr || WQ.keys.has(date)) return false;
+  dropDraft();
+  return true;
 }
 async function offerDraft() {
   let d = null;
@@ -3979,6 +3998,37 @@ function pickMime() {
   for (const m of c) { try { if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m; } catch (e) { /* ignore */ } }
   return '';
 }
+
+// Only compare playable takes of the same song (or two unassigned takes).
+function savedTakeSheet(sheet, date, take, checked) {
+  let previous = null;
+  // Date keys are ISO days. Skip older days without sorting or checking diary content.
+  const days = Object.keys(S.days);
+  for (let i = days.length - 1; i >= 0; i--) {
+    const day = days[i]; // usually newest first, but imports can arrive out of order
+    if (day > date || (previous && day < previous.day)) continue;
+    for (const r of S.days[day].recs) {
+      if (r.id === take.id || (r.song || null) !== take.song || !hasAudio(r)) continue;
+      if (!previous || day > previous.day || (r.at || 0) >= (previous.r.at || 0)) previous = { r, day };
+    }
+  }
+  const row = (label, r, day) => h('div', { role: 'group', 'aria-label': label },
+    h('p', { class: 'lbl' }, label), RecRow(r, day, { label: fmtMD(day), noMore: true }));
+  // Keep the current dialog and focus return target. No second slide-in over the player.
+  const body = $('.sheet-body', sheet.sheet);
+  sheet.head.textContent = '녹음을 저장했어요';
+  sheet.sheet.setAttribute('aria-label', sheet.head.textContent);
+  body.replaceChildren(h('div', { class: 'rc-saved' },
+    row('바로 듣기', take, date),
+    previous ? row('이전 연습과 비교', previous.r, previous.day) : null,
+    checked ? h('p', { class: 'hint' }, '‘마지막 1회 녹음’도 체크했어요.') : null));
+  body.scrollTop = 0;
+  sheet.sheet.append(h('div', { class: 'sheet-foot' },
+    h('button', { class: 'btn ink', onclick: () => closeSheet(sheet) }, '연습으로 돌아가기')));
+  sheet.head.focus({ preventScroll: true });
+  Player.sync();
+}
+
 async function openRecorder(date) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) { micFallback(date, 'unsupported'); return; }
   try { const d = await Store.get('meta', 'recDraft'); if (d && d.blob && d.blob.size) { offerDraft(); return; } } catch (e) { /* no draft */ }
@@ -3989,8 +4039,9 @@ async function openRecorder(date) {
   let acc = 0, segStart = 0, marks = [];
   const elapsed = () => acc + (stage === 'recording' ? (performance.now() - segStart) / 1000 : 0);
   const barsN = 30;
-  const status = h('p', { class: 'hint', role: 'status', 'aria-live': 'polite' }, '마이크를 준비하고 있어요…');
-  const timeEl = h('div', { class: 'rc-time' }, '0:00');
+  const notice = h('p', { class: 'rc-notice', role: 'alert' });
+  const status = h('p', { class: 'rc-status', role: 'status', 'aria-live': 'polite' }, '마이크를 준비하고 있어요…');
+  const timeEl = h('div', { class: 'rc-time', role: 'timer', 'aria-label': '녹음 시간' }, '0:00');
   const meter = h('div', { class: 'rc-meter', 'aria-hidden': 'true' });
   for (let i = 0; i < barsN; i++) meter.append(h('i'));
   const markInfo = h('p', { class: 'rc-marks hint' });
@@ -4015,7 +4066,7 @@ async function openRecorder(date) {
     inp.click();
   };
   const drawMr = () => {
-    if (stage === 'review' || stage === 'saved') { mrBox.replaceChildren(); return; }
+    if (!['ready', 'recording', 'paused'].includes(stage)) { mrBox.replaceChildren(); return; }
     if (!mr) {
       mrBox.replaceChildren(h('div', { class: 'mr-row' }, icon('music', 18), h('span', { class: 'mr-name' }, '반주(MR) 틀고 녹음하기'), h('span', { class: 'sp' }),
         lastMr ? h('button', { class: 'btn soft sm', onclick: () => loadMr(lastMr.blob, lastMr.name) }, '지난 반주') : null,
@@ -4050,12 +4101,12 @@ async function openRecorder(date) {
   const onVis = () => {
     if (document.visibilityState === 'hidden') leaving();
     if (document.visibilityState === 'hidden' && (stage === 'recording')) leftAt = Date.now();
-    else if (document.visibilityState === 'visible' && leftAt) { leftAt = 0; status.textContent = '앱을 나갔다 오면 그동안은 녹음이 안 될 수 있어요. 반주는 여기 ‘반주 틀고 녹음하기’로 틀어 주세요.'; status.style.color = 'var(--red)'; }
+    else if (document.visibilityState === 'visible' && leftAt) { leftAt = 0; if (stage === 'recording') notice.textContent = '앱을 떠난 동안 소리가 빠졌을 수 있어요. 저장 전에 확인해 주세요.'; }
   };
   document.addEventListener('visibilitychange', onVis);
   window.addEventListener('pagehide', leaving);
   const g0 = S.days[date] && S.days[date].goal.trim();
-  const box = h('div', { class: 'recorder' }, g0 ? h('p', { class: 'rc-focus clip' }, h('b', null, '집중 '), g0.split('\n')[0]) : null, status, timeEl, meter, markInfo, mrBox, acts);
+  const box = h('div', { class: 'recorder' }, g0 ? h('p', { class: 'rc-focus clip' }, h('b', null, '집중 '), g0.split('\n')[0]) : null, status, timeEl, meter, notice, acts, markInfo, mrBox);
   const cleanup = () => {
     S.recording = false;
     cancelAnimationFrame(raf); clearInterval(tick); clearInterval(draftTick);
@@ -4069,8 +4120,9 @@ async function openRecorder(date) {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
   };
   const sheet = openSheet({ title: '녹음', body: box, onClose: cleanup, beforeClose: () => {
-    if (stage === 'recording' || stage === 'paused') { status.textContent = '먼저 ‘끝내기’를 눌러 녹음을 마쳐 주세요.'; status.style.color = 'var(--red)'; toast('먼저 ‘끝내기’를 눌러 녹음을 마쳐 주세요.'); return false; }
-    if (stage === 'review' && Date.now() - warned > 3000) { warned = Date.now(); status.textContent = '저장하지 않은 녹음이 있어요. 그래도 닫으려면 한 번 더 누르세요.'; status.style.color = 'var(--red)'; return false; }
+    if (stage === 'saving' || stage === 'stopping') return false;
+    if (stage === 'recording' || stage === 'paused') { notice.textContent = '먼저 ‘녹음 중지’를 눌러 주세요.'; return false; }
+    if (stage === 'review' && Date.now() - warned > 3000) { warned = Date.now(); notice.textContent = '저장하지 않은 녹음이 있어요. 버리려면 한 번 더 닫으세요.'; return false; }
     if (stage === 'review') dropDraft();
     return true;
   } });
@@ -4099,33 +4151,49 @@ async function openRecorder(date) {
   const idle = () => {
     stage = 'ready';
     meter.hidden = false;
-    status.style.color = '';
-    status.textContent = actx ? '소리를 내 보며 막대가 움직이는지 확인하고 시작하세요. 막대가 노랗게 되면 폰을 조금 멀리 두세요.' : '준비됐어요.';
+    box.insertBefore(notice, acts);
+    notice.textContent = ''; warned = 0;
+    status.textContent = '녹음 준비';
     timeEl.textContent = '0:00';
     acc = 0; marks = []; drawMarks();
     box.classList.remove('on', 'paused');
     drawMr();
-    acts.replaceChildren(h('button', { class: 'btn redb big wide', onclick: begin }, h('span', { class: 'dot white' }), '녹음 시작'));
+    acts.replaceChildren(actx ? h('p', { class: 'hint' }, '막대가 노랗게 변하면 폰을 조금 멀리 두세요.') : '', h('button', { class: 'btn redb big wide', onclick: begin }, h('span', { class: 'dot white' }), '녹음 시작'));
   };
   const recActs = () => {
-    const paused = stage === 'paused';
+    const toggle = h('button', { class: 'btn big ink', onclick: () => {
+      if (stage !== 'recording' && stage !== 'paused') return;
+      const pause = stage === 'recording';
+      try { if (pause) rec.pause(); else rec.resume(); } catch (e) { return; }
+      if (pause) { acc = elapsed(); mrStop(); }
+      else { segStart = performance.now(); if (mr) mr.audio.play().catch(() => {}); }
+      stage = pause ? 'paused' : 'recording';
+      box.classList.toggle('paused', pause);
+      status.textContent = pause ? '일시정지' : '녹음 중';
+      toggle.className = 'btn big ' + (pause ? 'redb' : 'ink');
+      toggle.replaceChildren(icon(pause ? 'mic' : 'pause', 20), pause ? '녹음 재개' : '일시정지');
+      mark.disabled = pause;
+      haptic(10);
+      if (mr) drawMr();
+    } }, icon('pause', 20), '일시정지');
+    const mark = h('button', { class: 'btn wide', onclick: () => {
+      const t = Math.round(elapsed() * 10) / 10;
+      marks.push({ id: uid('m'), t, text: '' }); drawMarks(); haptic(14); toast(`${fmtT(t)}에 표시했어요`);
+    } }, icon('flag', 20), '여기 표시');
     acts.replaceChildren(
-      h('div', { class: 'rc-row' },
-        rec && typeof rec.pause === 'function' ? h('button', { class: 'btn soft big', onclick: () => {
-          if (stage === 'recording') { try { rec.pause(); } catch (e) { return; } acc = elapsed(); stage = 'paused'; box.classList.add('paused'); mrStop(); status.textContent = '잠깐 멈췄어요. 이어서 녹음하거나 끝내세요.'; }
-          else { try { rec.resume(); } catch (e) { return; } segStart = performance.now(); stage = 'recording'; box.classList.remove('paused'); if (mr) mr.audio.play().catch(() => {}); status.textContent = '녹음 중이에요.'; }
-          haptic(10); recActs(); drawMr();
-        } }, icon(paused ? 'mic' : 'pause', 20), paused ? '이어서' : '잠깐 멈춤') : null,
-        h('button', { class: 'btn soft big', disabled: paused, onclick: () => { const t = Math.round(elapsed() * 10) / 10; marks.push({ id: uid('m'), t, text: '' }); drawMarks(); haptic(14); toast(`${fmtT(t)}에 표시했어요`); } }, icon('flag', 20), '여기 표시')),
-      h('button', { class: 'btn ink big wide', onclick: ev => {
-        if (stage !== 'recording' && stage !== 'paused') return;
-        ev.currentTarget.disabled = true;
-        clearInterval(tick); clearInterval(draftTick); durSec = elapsed(); stage = 'stopping'; mrStop();
-        status.textContent = '녹음을 마무리하고 있어요…';
-        try { rec.stop(); } catch (e) { /* ignore */ }
-      } }, icon('stop', 20), '끝내기'));
+      h('div', { class: 'rc-row' }, typeof rec.pause === 'function' ? toggle : null,
+        h('button', { class: 'btn soft big', onclick: () => {
+          if (stage !== 'recording' && stage !== 'paused') return;
+          if (rec.state === 'inactive') return; // system stop already queued
+          try { rec.stop(); } catch (err) { notice.textContent = '중지하지 못했어요. 다시 눌러 주세요.'; return; }
+          clearInterval(tick); clearInterval(draftTick); durSec = elapsed(); stage = 'stopping'; mrStop();
+          status.textContent = '녹음을 마무리하고 있어요…';
+          for (const button of $$('button', acts)) button.disabled = true;
+        } }, icon('stop', 20), '녹음 중지')), mark);
+    acts.querySelector('button').focus({ preventScroll: true });
   };
   const begin = () => {
+    if (!stream.active) { closeSheet(sheet, true); openRecorder(date); return; }
     mime = pickMime(); chunks = [];
     try { rec = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 160000 } : undefined); }
     catch (e) { try { rec = new MediaRecorder(stream); } catch (e2) { toast('녹음을 시작하지 못했어요.'); return; } }
@@ -4134,22 +4202,30 @@ async function openRecorder(date) {
       if (wantDraft) { wantDraft = false; savePartial(); }
     };
     rec.onstop = () => {
+      if (sheet.closed) return;
+      const interrupted = stage !== 'stopping';
       clearInterval(draftTick); wantDraft = false;
       if (stage === 'recording' || stage === 'paused') { durSec = elapsed(); clearInterval(tick); mrStop(); } /* stopped by the system (mic taken, error) */
       blob = new Blob(chunks, { type: (rec.mimeType || mime || 'audio/webm').split(';')[0] });
+      if (!blob.size) {
+        S.recording = false; Native.keepAwake(false); idle();
+        notice.textContent = '녹음된 소리가 없어요. 마이크를 확인하고 다시 시작해 주세요.';
+        return;
+      }
+      if (interrupted) notice.textContent = '녹음이 중단됐어요. 남은 소리를 확인하고 저장해 주세요.';
       saveDraft({ blob, date, durSec, marks: marks.slice(), at: Date.now() });
       review();
     };
     rec.onerror = () => { try { if (rec.state !== 'inactive') rec.stop(); } catch (e) { /* ignore */ } };
-    rec.start(1000);
+    try { rec.start(1000); } catch (err) { notice.textContent = '녹음을 시작하지 못했어요. 다시 시도해 주세요.'; return; }
     segStart = performance.now(); acc = 0;
     stage = 'recording'; S.recording = true; resumeQuiet();
     tick = setInterval(() => { timeEl.textContent = fmtDur(elapsed()); }, 250);
     draftSize = 0; draftAt = Date.now(); wantDraft = false;
     clearInterval(draftTick);
     draftTick = setInterval(() => { if (Date.now() - draftAt >= Math.max(30000, draftSize / 1e6 * 3000)) savePartial(); }, 5000); /* 30 s, 10 MB → 30 s, 40 MB → 2 min */
-    status.style.color = '';
-    status.textContent = '녹음 중이에요. 화면은 켜진 채로 둘게요.';
+    notice.textContent = '';
+    status.textContent = '녹음 중';
     box.classList.add('on');
     Native.keepAwake(true);
     if (mr) { try { mr.audio.currentTime = 0; } catch (e) { /* ignore */ } mr.audio.play().catch(() => {}); }
@@ -4157,43 +4233,77 @@ async function openRecorder(date) {
     recActs(); drawMr();
   };
   const review = () => {
+    // Move focus while the old controls still exist. Reading layout after inserting
+    // the player and all song options would force a synchronous review layout.
+    sheet.sheet.querySelector('.sheet-body').scrollTop = 0;
+    sheet.head.focus({ preventScroll: true });
     stage = 'review'; S.recording = false;
     meter.hidden = true;
     drawMr();
     box.classList.remove('on', 'paused');
     Native.keepAwake(false);
     timeEl.textContent = fmtDur(durSec);
-    status.style.color = '';
-    status.textContent = durSec < 1 ? '너무 짧게 녹음됐어요. 다시 녹음해 보세요.' : '들어 보고 저장하세요.';
-    const e = S.days[date];
+    status.textContent = '저장 전 확인';
+    if (durSec < 1 && !notice.textContent) notice.textContent = '1초 미만의 짧은 녹음이에요.';
     const key = defaultSongKey(date);
-    const sTitle = songTitleFor(date, key);
-    const titleInp = h('input', { class: 'input', value: `${sTitle || '녹음'} ${nextTake(date, key)}`, maxlength: 60, 'aria-label': '녹음 이름' });
     const songSel = songSelect(date, key);
-    songSel.addEventListener('change', () => { const t = songTitleFor(date, songSel.value); titleInp.value = `${t || '녹음'} ${nextTake(date, songSel.value)}`; });
+    // The picker already resolved titles for songs outside today's practice.
+    const selectedTitle = () => songSel.value ? songSel.selectedOptions[0].textContent : '';
+    const titleInp = h('input', { class: 'input', maxlength: 60, 'aria-label': '녹음 이름' });
+    const nameTake = () => {
+      const title = selectedTitle();
+      titleInp.value = `${title || '녹음'} ${nextTake(date, songSel.value, title)}`;
+    };
+    nameTake();
+    songSel.addEventListener('change', nameTake);
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     let preview = null;
     try { previewUrl = URL.createObjectURL(blob); preview = h('audio', { controls: true, src: previewUrl, preload: 'metadata' }); preview.addEventListener('error', () => { preview.hidden = true; }); } catch (e2) { preview = null; }
     const saveBtn = h('button', { class: 'btn ink big wide' }, '저장하기');
+    const discard = h('button', { class: 'btn soft wide', onclick: () => {
+      if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+      blob = null; dropDraft(); idle();
+      acts.querySelector('button').focus();
+    } }, '버리고 다시 녹음');
+    let take = null;
     saveBtn.onclick = async () => {
-      saveBtn.disabled = true; saveBtn.textContent = '저장하는 중…';
+      stage = 'saving';
+      box.setAttribute('aria-busy', 'true');
+      saveBtn.disabled = discard.disabled = titleInp.disabled = songSel.disabled = true;
+      saveBtn.textContent = '저장하는 중…';
       try {
-        const info = await storeAudio(blob, 'recording.' + extFor(blob.type));
-        const song = songSel.value || null;
-        const d = ensureDay(date);
-        d.recs.push({ id: uid('r'), aud: info.aud, mime: info.mime, size: info.size, title: titleInp.value.trim() || '녹음', song, songTitle: songTitleFor(date, song), dur: Math.round(durSec * 10) / 10, fav: false, at: Date.now(), src: 'mic', marks: marks.slice() });
-        touch(date);
-        stage = 'saved';
-        await dropDraftWhenSaved(date);
-        /* 노래 전 루틴 ⑥ '마지막 1회 녹음' */
-        const last = date === todayStr() && S.settings.drills.some(x => x.id === 'rt_rec') && drillList(date).find(x => x.id === 'rt_rec');
-        closeSheet(sheet, true);
-        if (last && last.done < last.target) bump(date, 'rt_rec', 1); else render();
-        toast(marks.length ? `녹음을 저장했어요. 표시한 곳에 메모를 달아 보세요.` : last && last.done < last.target ? '녹음을 저장했어요 · ‘마지막 1회 녹음’도 체크했어요' : '녹음을 저장했어요');
-      } catch (err) { saveBtn.disabled = false; saveBtn.textContent = '저장하기'; toast(assetErrMsg(err)); }
+        // If only the day write failed, retry that write without adding a second take.
+        if (!take) {
+          const info = await storeAudio(blob, 'recording.' + extFor(blob.type));
+          const song = songSel.value || null;
+          take = { id: uid('r'), aud: info.aud, mime: info.mime, size: info.size, title: titleInp.value.trim() || '녹음', song, songTitle: selectedTitle(), dur: Math.round(durSec * 10) / 10, fav: false, at: Date.now(), src: 'mic', marks: marks.slice() };
+          ensureDay(date).recs.push(take);
+          touch(date);
+        }
+        if (!await dropDraftWhenSaved(date)) throw { name: S.saveErr };
+      } catch (err) {
+        box.removeAttribute('aria-busy');
+        stage = take ? 'pending' : 'review';
+        if (!take) discard.disabled = titleInp.disabled = songSel.disabled = false;
+        warned = 0;
+        saveBtn.disabled = false; saveBtn.textContent = '다시 저장';
+        acts.insertBefore(notice, saveBtn);
+        notice.textContent = assetErrMsg(err);
+        saveBtn.focus({ preventScroll: true });
+        saveBtn.scrollIntoView({ block: 'nearest' });
+        return;
+      }
+      stage = 'saved';
+      const last = date === todayStr() && S.settings.drills.some(x => x.id === 'rt_rec') && drillList(date).find(x => x.id === 'rt_rec');
+      const checked = last && last.done < last.target;
+      if (preview) preview.pause();
+      cleanup();
+      sheet.beforeClose = null;
+      sheet.onClose = checked ? null : softRender;
+      savedTakeSheet(sheet, date, take, checked);
+      if (checked) bump(date, 'rt_rec', 1);
     };
-    acts.replaceChildren(h('div', { class: 'rc-review' }, preview, field('이름', titleInp), field('어떤 노래의 녹음인가요?', songSel)), saveBtn,
-      h('button', { class: 'btn soft wide', onclick: () => { if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; } blob = null; dropDraft(); idle(); } }, '버리고 다시 녹음'));
+    acts.replaceChildren(h('div', { class: 'rc-review' }, preview, field('이름', titleInp), field('어떤 노래의 녹음인가요?', songSel)), saveBtn, discard);
   };
   idle();
 }
@@ -5371,12 +5481,102 @@ function AllRecsPanel() {
       !S.lib.best ? h('div', null, h('button', { class: 'btn soft mt', onclick: () => goSection('sec-recs') }, icon('mic', 18), '오늘 화면에서 녹음하기')) : null));
     return page;
   }
-  let last = '';
   const box = h('div', { class: 'recs' });
-  rows.forEach(({ d, r }) => {
-    if (d !== last) { last = d; box.append(h('div', { class: 'tl-d' }, h('button', { onclick: () => goDate(d) }, fmtMD(d)), h('span', { class: 'hint wd' + dowClass(d) }, WD[parseYmd(d).getDay()] + '요일'))); }
-    box.append(RecRow(r, d));
-  });
+  const appendRow = (parent, i) => {
+    const { d, r } = rows[i];
+    if (!i || rows[i-1].d !== d) parent.append(h('div', { class: 'tl-d' }, h('button', { onclick: () => goDate(d) }, fmtMD(d)), h('span', { class: 'hint wd' + dowClass(d) }, WD[parseYmd(d).getDay()] + '요일')));
+    const row = RecRow(r, d);
+    parent.append(row);
+    return row;
+  };
+  if (rows.length <= 64) {
+    rows.forEach((_, i) => appendRow(box, i));
+  } else {
+    // Reserve the entire scroll range. Fill visible blocks first and keep every row
+    // once built so keyboard navigation, focus restoration and the player still work.
+    const size = 16, pending = new Map();
+    const focused = document.activeElement.closest('[data-rec]')?.dataset.rec;
+    const fill = block => {
+      const start = pending.get(block);
+      if (start == null) return;
+      pending.delete(block);
+      const end = Math.min(start + size, rows.length);
+      // Browser find can select a title while the controls are still pending.
+      const sel = window.getSelection?.();
+      const hit = sel?.setBaseAndExtent && !sel.isCollapsed && sel.anchorNode?.nodeType === Node.TEXT_NODE &&
+        block.contains(sel.anchorNode) && sel.anchorNode === sel.focusNode;
+      const offset = hit ? Math.min(sel.anchorOffset, sel.focusOffset) : -1;
+      const match = hit ? sel.toString() : '';
+      const index = hit ? start + sel.anchorNode.textContent.slice(0, offset).split('\n').length - 1 : -1;
+      block.replaceChildren();
+      block.style.removeProperty('height');
+      for (let i = start; i < end; i++) {
+        const row = appendRow(block, i);
+        if (box.isConnected) Player.paintRow(row, Player.isCur(rows[i].r.id), Player.eng());
+        if (i === index && match) {
+          for (const label of $$('.rec-title,.rec-song', row)) {
+            const at = label.textContent.indexOf(match);
+            if (at < 0) continue;
+            sel.setBaseAndExtent(label.firstChild, at, label.firstChild, at + match.length);
+            break;
+          }
+        }
+      }
+    };
+    for (let start = 0; start < rows.length; start += size) {
+      const block = h('div', { class: 'rec-block' });
+      const end = Math.min(start + size, rows.length);
+      let headers = 0, restore = false;
+      for (let i = start; i < end; i++) {
+        if (!i || rows[i-1].d !== rows[i].d) headers++;
+        if (focused === rows[i].r.id) restore = true;
+      }
+      block.style.height = ((end-start)*89 + headers*45) + 'px';
+      block.style.containIntrinsicHeight = 'auto ' + block.style.height;
+      box.append(block);
+      pending.set(block, start);
+      // Resolve the bottom edge before the browser computes an End-key jump.
+      if (end === rows.length) block.style.contentVisibility = 'visible';
+      if (!start || restore || end === rows.length) fill(block);
+      else {
+        // One text node per pending block keeps titles searchable without building players.
+        const titles = rows.slice(start, end).map(({ r }) => {
+          const title = String(r.title || '녹음');
+          return (r.songTitle && !title.startsWith(r.songTitle) ? title + ' ' + r.songTitle : title).replace(/[\r\n]/g, ' ');
+        });
+        block.append(h('div', { class: 'rec-titles', style: 'line-height:' + (89 + headers*45/titles.length) + 'px' }, titles.join('\n')));
+      }
+    }
+    const observer = window.IntersectionObserver && new IntersectionObserver(entries => {
+      if (box.isConnected) for (const entry of entries) if (entry.isIntersecting) fill(entry.target);
+    }, { rootMargin: '800px 0px' });
+    if (observer) for (const block of pending.keys()) observer.observe(block);
+    // While swiping, spend the frame budget on the viewport, not distant rows.
+    // One anchor adjustment can follow each height change. Only throttle bursts,
+    // and bound the deferral so scroll anchoring cannot starve the remaining rows.
+    let lastScroll = 0, scrollUntil = 0, skipped = 0;
+    const scrolling = () => {
+      const now = performance.now();
+      if (now - lastScroll < 50) scrollUntil = now + 80;
+      lastScroll = now;
+    };
+    if (observer) window.addEventListener('scroll', scrolling, { passive: true });
+    const next = () => {
+      if (!box.isConnected || !pending.size) {
+        if (observer) {
+          observer.disconnect();
+          window.removeEventListener('scroll', scrolling);
+        }
+        return;
+      }
+      if (performance.now() >= scrollUntil || skipped >= 2) {
+        skipped = 0;
+        fill(pending.keys().next().value);
+      } else skipped++;
+      requestAnimationFrame(next);
+    };
+    requestAnimationFrame(next);
+  }
   page.append(box);
   return page;
 }

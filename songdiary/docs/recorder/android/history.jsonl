@@ -1,0 +1,9 @@
+{"version":"main","round":1,"visible":2490,"scroll":987,"p95":25.2,"jump":1,"allRows":2490,"renderTasks":[1912,572],"scrollTasks":[],"afterTasks":[]}
+{"version":"initial","round":1,"visible":32,"scroll":996,"p95":19.3,"jump":19,"allRows":3797,"renderTasks":[],"scrollTasks":[],"afterTasks":[119]}
+{"version":"candidate","round":1,"visible":69,"scroll":1029,"p95":19.8,"jump":1,"allRows":3925,"renderTasks":[],"scrollTasks":[],"afterTasks":[110]}
+{"version":"candidate","round":2,"visible":49,"scroll":1096,"p95":22.8,"jump":1,"allRows":3967,"renderTasks":[],"scrollTasks":[119],"afterTasks":[124,84]}
+{"version":"initial","round":2,"visible":62,"scroll":997,"p95":18.8,"jump":19,"allRows":3698,"renderTasks":[],"scrollTasks":[],"afterTasks":[]}
+{"version":"main","round":2,"visible":2633,"scroll":997,"p95":30.6,"jump":1,"allRows":2633,"renderTasks":[2205,371],"scrollTasks":[],"afterTasks":[]}
+{"version":"initial","round":3,"visible":62,"scroll":991,"p95":20.7,"jump":20,"allRows":3833,"renderTasks":[],"scrollTasks":[],"afterTasks":[61,54,112]}
+{"version":"candidate","round":3,"visible":64,"scroll":994,"p95":23.1,"jump":0,"allRows":3832,"renderTasks":[],"scrollTasks":[],"afterTasks":[76,79]}
+{"version":"main","round":3,"visible":2101,"scroll":997,"p95":28.2,"jump":2,"allRows":2101,"renderTasks":[1426,667],"scrollTasks":[],"afterTasks":[]}
